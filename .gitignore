@@ -1,0 +1,65 @@
+# Environment files and secrets. Keep the safe template available for setup.
+.env
+.env.*
+!.env.example
+*.env
+!.env.example
+.streamlit/secrets.toml
+.streamlit/secrets.*
+
+# Local virtual environments and Python-generated files
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Tests, coverage, and tool caches / temporary workspaces
+.pytest_cache/
+.pytest-tmp/
+.pytest-tmp*/
+pytest-tmp/
+pytest-tmp*/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# Local app state, databases, logs, backups, and temporary/runtime files
+.lifepilot/
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.sqlite-*
+*.log
+*.bak
+*.backup
+*.old
+*.tmp
+*.temp
+*.swp
+*.swo
+*.orig
+*.rej
+*.pid
+
+# Local/raw datasets and trained model artifacts pending redistribution review
+data/raw/
+models/ml_traffic/*.joblib
+models/ml_traffic/*.pkl
+
+# IDE and operating-system files
+.idea/
+.vscode/
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.DS_Store
+Thumbs.db
+Desktop.ini
