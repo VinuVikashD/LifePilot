@@ -6,6 +6,7 @@ from lifepilot.ui_navigation import (
     PAGE_OVERVIEW,
     PAGE_PLAN,
     PAGE_ROUTE_MONITORING,
+    WORKSPACE_STATE_KEY,
     page_has_section,
     restore_workspace_state,
     stash_workspace_state,
@@ -59,6 +60,33 @@ def test_streamlit_app_uses_one_global_wide_responsive_layout():
     assert "@media (max-width: 520px)" in app_source
 
 
+def test_global_light_theme_and_shared_ui_styles_cover_all_workspaces():
+    project_root = Path(__file__).resolve().parents[1]
+    theme = (project_root / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+    app_source = (project_root / "app.py").read_text(encoding="utf-8")
+    assert 'base = "light"' in theme
+    for color in (
+        "#2563EB", "#F5F8FC", "#FFFFFF", "#25364A", "#64748B", "#E2E8F0"
+    ):
+        assert color in theme or color in app_source
+    for selector in (
+        'data-testid="stSidebar"', 'data-testid="stMetric"',
+        'data-testid="stForm"', 'data-testid="stExpander"',
+        'data-testid="stTabs"', 'data-testid="stDataFrame"',
+        'data-testid="stAlert"', '[data-baseweb="input"]',
+    ):
+        assert selector in app_source
+
+
+def test_route_map_uses_light_theme_palette_with_contrasting_route_colors():
+    project_root = Path(__file__).resolve().parents[1]
+    route_map = (project_root / "lifepilot" / "routing" / "route_map.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"#2563EB"' in route_map
+    assert '"#0D9488"' in route_map
+
+
 def test_navigation_stashes_and_restores_unsaved_widget_edits():
     state = {
         "lifepilot_navigation_page": PAGE_PLAN,
@@ -75,6 +103,55 @@ def test_navigation_stashes_and_restores_unsaved_widget_edits():
     assert state["plan_with_ai_goal_input"] == "Prepare for interviews"
     assert state["personal_goal_date_goal-1"] == "2026-11-18"
     assert state["lifepilot_navigation_page"] == PAGE_ROUTE_MONITORING
+
+
+def test_duration_widget_edit_survives_navigation_state_round_trip():
+    duration_key = "saved_goal_duration_goal-1_task-1"
+    state = {
+        "lifepilot_navigation_page": PAGE_MY_PLANS,
+        duration_key: 35,
+    }
+
+    stash_workspace_state(state)
+    state.pop(duration_key)
+    state["lifepilot_navigation_page"] = PAGE_ROUTE_MONITORING
+    restore_workspace_state(state)
+
+    assert state[duration_key] == 35
+
+
+def test_form_submitter_state_is_not_stashed_or_restored():
+    submitter_key = (
+        "FormSubmitter:goal_task_durations_goal-1-Save task durations"
+    )
+    state = {
+        "lifepilot_navigation_page": PAGE_MY_PLANS,
+        "saved_goal_duration_goal-1_task-1": 35,
+        submitter_key: True,
+    }
+
+    stash_workspace_state(state)
+
+    assert submitter_key not in state[WORKSPACE_STATE_KEY]
+    assert state[WORKSPACE_STATE_KEY]["saved_goal_duration_goal-1_task-1"] == 35
+
+
+def test_restore_skips_legacy_form_submitter_state():
+    submitter_key = (
+        "FormSubmitter:goal_task_durations_goal-1-Save task durations"
+    )
+    state = {
+        "lifepilot_navigation_page": PAGE_MY_PLANS,
+        WORKSPACE_STATE_KEY: {
+            "saved_goal_duration_goal-1_task-1": 40,
+            submitter_key: True,
+        },
+    }
+
+    restore_workspace_state(state)
+
+    assert state["saved_goal_duration_goal-1_task-1"] == 40
+    assert submitter_key not in state
 
 
 def test_task_checkbox_key_is_scoped_by_goal_plan_version_and_task():

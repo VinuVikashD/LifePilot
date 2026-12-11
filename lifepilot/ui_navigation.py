@@ -25,16 +25,28 @@ _PAGE_SECTIONS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def _is_transient_widget_key(key: str) -> bool:
+    """Identify internal Streamlit form-submit state that cannot be restored."""
+    return key.startswith("FormSubmitter:")
+
+
 def page_has_section(page: str, section: str) -> bool:
     """Return whether a section belongs on a navigable page."""
     return section in _PAGE_SECTIONS.get(page, ())
 
 
 def stash_workspace_state(session_state) -> None:
-    """Keep widget values in non-widget session keys before page navigation."""
-    saved = dict(session_state.get(WORKSPACE_STATE_KEY, {}))
+    """Keep editable widget values, excluding transient form-submit buttons."""
+    saved = {
+        key: value
+        for key, value in session_state.get(WORKSPACE_STATE_KEY, {}).items()
+        if not _is_transient_widget_key(key)
+    }
     for key, value in session_state.items():
-        if key not in (WORKSPACE_STATE_KEY, NAVIGATION_STATE_KEY):
+        if (
+            key not in (WORKSPACE_STATE_KEY, NAVIGATION_STATE_KEY)
+            and not _is_transient_widget_key(key)
+        ):
             saved[key] = value
     session_state[WORKSPACE_STATE_KEY] = saved
 
@@ -43,7 +55,11 @@ def restore_workspace_state(session_state) -> None:
     """Restore widget keys after Streamlit cleaned up widgets on another page."""
     saved = session_state.get(WORKSPACE_STATE_KEY, {})
     for key, value in saved.items():
-        if key not in (WORKSPACE_STATE_KEY, NAVIGATION_STATE_KEY) and key not in session_state:
+        if (
+            key not in (WORKSPACE_STATE_KEY, NAVIGATION_STATE_KEY)
+            and not _is_transient_widget_key(key)
+            and key not in session_state
+        ):
             session_state[key] = value
 
 

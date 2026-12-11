@@ -12,7 +12,7 @@ from lifepilot.ml_traffic.features import (
     TARGET_COLUMN,
     build_supervised_frame,
 )
-from lifepilot.ml_traffic.prediction import load_speed_model, predict_next_speed
+from lifepilot.ml_traffic.prediction import load_speed_metadata, load_speed_model, predict_next_speed
 from lifepilot.ml_traffic.training import chronological_split, train_and_evaluate
 
 
@@ -211,6 +211,27 @@ def test_dashboard_summary_loads_saved_model_and_reports_real_metadata():
     assert summary["prediction_horizon_seconds"] == pytest.approx(0.5)
     assert summary["metrics"]["Linear Regression"]["mae_kmh"] == pytest.approx(2.499863)
     assert summary["metrics"]["Persistence baseline"]["mae_kmh"] == pytest.approx(3.422546)
+    assert summary["training_rows"] == 67_094
+    assert summary["test_rows"] == 16_242
+    assert summary["split_method"].startswith("chronological")
+    assert summary["metrics"]["Random Forest"]["r2"] == pytest.approx(0.435443)
+    assert summary["validation_metrics"]["Linear Regression"]["rmse_kmh"] == pytest.approx(2.526602)
+    assert summary["prediction_available"] is False
+    assert summary["prediction_status_message"] == (
+        "Live ML prediction unavailable – compatible vehicle observations are not connected."
+    )
+
+
+def test_dashboard_keeps_saved_evaluation_visible_if_model_artifact_is_missing():
+    result = load_dashboard_summary(
+        model_loader=lambda: (_ for _ in ()).throw(FileNotFoundError("hidden local path")),
+        metadata_loader=lambda: load_speed_metadata(),
+    )
+    assert result["available"] is True
+    assert result["model_available"] is False
+    assert result["prediction_available"] is False
+    assert result["summary"]["metrics"]["Linear Regression"]["mae_kmh"] == pytest.approx(2.499863)
+    assert "hidden local path" not in result["model_status_message"]
 
 
 def test_dashboard_summary_handles_missing_model_without_exposing_exception():

@@ -94,7 +94,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
     // Leaflet's default marker images are relative URLs. In Streamlit's
     // isolated component document those URLs may point at the wrong origin,
     // so use a self-contained SVG for both normal and retina displays.
-    const markerSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="42" viewBox="0 0 32 42"><path d="M16 1C7.7 1 1 7.7 1 16c0 10.5 15 25 15 25s15-14.5 15-25C31 7.7 24.3 1 16 1z" fill="#ff7b80" stroke="#ffffff" stroke-width="2"/><circle cx="16" cy="16" r="5" fill="#ffffff"/></svg>`;
+    const markerSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="42" viewBox="0 0 32 42"><path d="M16 1C7.7 1 1 7.7 1 16c0 10.5 15 25 15 25s15-14.5 15-25C31 7.7 24.3 1 16 1z" fill="#2563EB" stroke="#ffffff" stroke-width="2"/><circle cx="16" cy="16" r="5" fill="#ffffff"/></svg>`;
     const markerImage = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(markerSvg)}`;
     L.Icon.Default.mergeOptions({
       iconUrl: markerImage,

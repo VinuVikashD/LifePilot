@@ -1,92 +1,184 @@
 # LifePilot final application-readiness status
 
-Audit date: 7 December 2026 (Asia/Kolkata)
+Audit date: 11 December 2026 (Asia/Kolkata)
 
-## Scope and approach
+## Scope and safety
 
-The existing application, configuration, project modules, model files, test suite, and available UI navigation were inspected. No application feature or API integration was rewritten. The real `.lifepilot` SQLite databases were not opened for this audit, and no WhatsApp message or TomTom/Open-Meteo request was sent.
+The application source, configuration, documentation, tests, Git state, and local SQLite schemas were inspected. Both project databases were opened read-only and passed SQLite integrity checks. No monitoring jobs, preferences, credentials, or production database records were changed. No TomTom, Open-Meteo, Meta, or Ollama live request was made. No WhatsApp message was sent. No browser verification had been performed at the initial audit; the later screenshot review is recorded below.
 
-The project root does not contain Git metadata, and `git status` reports that this directory is not a Git repository. A `.venv` exists and uses Python 3.13.15.
+The full pytest suite was run with provider credential environment variables blanked and pytest's cache provider disabled. The suite includes an ML unit test that fits disposable estimators in a temporary directory; the saved project model was not retrained or replaced. Python syntax was checked by compiling source text in memory to avoid writing bytecode.
 
 ## Architecture summary
 
-- `app.py` is the Streamlit entry point. A sidebar radio selects Overview, Plan with AI, My Plans, or Route Monitoring.
-- `lifepilot/` holds goal understanding, task planning/editing, goal persistence/scheduling, route providers, monitoring, weather, notifications, WhatsApp, and ML helper modules.
-- Monitoring jobs and personal goals are persisted separately in project-local SQLite databases under `.lifepilot/`.
-- `lifepilot/routing/scheduler.py` starts a single process-level scheduler through Streamlit's cached resource. It checks persisted due jobs while Streamlit is running.
-- `lifepilot/ml_traffic/` loads the saved vehicle-speed pipeline and metadata. The ML experiment remains separate from TomTom travel-duration estimates.
+- `app.py` is the Streamlit entry point and routes between Overview, Plan with AI, My Plans, and Route Monitoring.
+- `lifepilot/` contains planning, persistence, scheduling, routing, monitoring, weather, notifications, WhatsApp, and ML modules.
+- Personal goals and monitoring jobs are persisted separately in SQLite under `.lifepilot/`.
+- The in-app monitoring scheduler processes opted-in due jobs while Streamlit is running.
+- The Chennai ML pipeline predicts individual vehicle speed for a historical Saidapet sample. It is not converted into a TomTom route-duration estimate.
+- Appointment dates and times are parsed from user-entered text and form fields. Google Calendar synchronization is not implemented.
 
-## Baseline and environment
+## Validation
 
-| Check | Result |
+| Check | Verified result |
 |---|---|
-| Full pytest suite | **319 passed in 22.95 seconds** |
-| Focused integration/model suite | **102 passed in 6.82 seconds** |
-| Python compilation | `python -m compileall -q app.py lifepilot tests` succeeded |
+| Full pytest suite | 411 passed (latest reported full-suite result; duration not recorded here) |
+| Goal-store and monitoring migration tests | 50 passed |
+| Python syntax | 73 Python sources compiled in memory |
 | Dependency consistency | `pip check`: no broken requirements |
-| Streamlit / OpenAI / Pydantic / pytest | 1.66.0 / 3.35.1 / 2.14.1 / 9.1.1 |
-| ML stack | scikit-learn 1.9.1 / pandas 3.0.6 / NumPy 2.5.4 / joblib 1.6.0 |
-| Other relevant packages | python-dotenv 1.2.4 / openpyxl 3.1.5 |
-| `.env` handling | `.gitignore` excludes `.env` and `.lifepilot/`; `config.py` loads root `.env` relative to the module |
+| Diff whitespace | `git diff --check`: no whitespace errors; Git emitted line-ending normalization warnings |
+| ML dependencies recorded by saved metadata | scikit-learn 1.9.1, joblib 1.6.0, pandas 3.0.6, NumPy 2.5.4 |
+| Workbook reader | openpyxl 3.1.5 installed and now declared in requirements |
 
-The configured TomTom key and WhatsApp sender/recipient/template settings were checked for presence only; no credential values were read into the report. The optional OpenAI key is absent, which does not prevent Demo/Ollama operation. WhatsApp configuration reported no missing required fields and the current template mode is parameterized. No API request was used to validate credential freshness or Meta template approval.
+No live API or message delivery was verified by these checks.
 
-## Application sections and workflow
+## Screenshot evidence review (11 December 2026)
 
-The four page choices and their routing are present in `lifepilot/ui_navigation.py` and `app.py`. The UI also retains the existing wide layout CSS. **Real browser rendering and interaction were not verified.** The isolated Streamlit process could not open a local listening port in this environment, and the in-app browser returned `ERR_CONNECTION_REFUSED`. Streamlit's `AppTest` also stopped before running the script: Python 3.13 could not create its local asyncio socketpair because the sandbox denies that socket operation. The failure occurred in the test/runtime harness, before application widgets rendered.
+The user-provided screenshots were inspected as images. The original captures remain
+unchanged; numbered copies are in `docs/review_evidence/screenshots/`.
 
-| Section / workflow | Audit result |
-|---|---|
-| Overview | Navigation and render path inspected; browser display not verified |
-| Plan with AI | Demo planning/editor/save path inspected; end-to-end UI generation and save not verified |
-| My Plans | Persistent goal/task/schedule path inspected; browser checkbox behavior not verified |
-| Route Monitoring | Route/monitoring/notification paths inspected; browser display and controls not verified |
-| Chennai ML panel | **Artifact and metadata load succeeded directly** through the dashboard loader; browser rendering not verified |
-| Main goal-to-save-to-My-Plans workflow | Not completed in a real browser; isolated Streamlit test harness was blocked as described above |
-
-No screenshots were captured. `docs/review_evidence/` contains this status report only; no placeholder or synthetic screenshots were created.
-
-## Integration checks
-
-| Integration | Verified | Not verified / limitation |
+| Screenshot | Verified visually | Not established by the screenshot |
 |---|---|---|
-| TomTom | Configuration is present. Mocked route, alternatives, provider-error, timeout, and monitoring tests are included in the passing suite. | No live route lookup or live provider failure was induced; no route was fabricated. |
-| Open-Meteo | Forecast parsing and provider-failure behavior are covered by mocked tests in the passing suite. | No live forecast request was sent. |
-| Ollama | The app supports the local provider and Demo mode remains covered by unit tests. | `ollama ps`/`ollama list` could not reach `127.0.0.1:11434`; the runtime reported socket access forbidden. This does not establish whether Ollama is running on Windows outside this sandbox. |
-| WhatsApp Cloud API | Configuration and both parameterized and parameterless payload formats, consent checks, deduplication, and failure paths are covered by mocked tests. No test message was sent. | Token validity/expiry and template approval were not checked against Meta. The successful test-template message and custom-template-under-review status are prior user-reported facts, not reverified in this audit. |
-| Chennai Traffic ML | The saved joblib pipeline and metadata loaded successfully. Dashboard metadata reports 112,659 source observations, 83,336 examples, Linear Regression, MAE 2.499863 km/h, RMSE 3.423807 km/h, and R² 0.436690; these values agree with the saved experiment. | This is an approximately 0.5-second vehicle-level experiment from one Saidapet road section recorded on 13 February 2014. It is not city-wide, route-level, or day-ahead prediction and is not connected to TomTom route estimates or replanning. |
+| `01_overview.png` | Overview landing page, light theme, wide desktop canvas, and sidebar links to all four sections. | Overview metrics or navigation behavior. |
+| `02_plan_with_ai.png` | Demo interview plan, task editor, priorities, and time-budget summary are rendered. | Plan generation/edit/save behavior or persistence. The top of the form is outside the capture. |
+| `03_my_plans.png` | Historical My Plans capture with a saved plan, task controls, and the duration editor. | Excluded from final evidence because it shows the pre-fix `StreamlitValueAssignmentNotAllowedError` at Save task durations. |
+| `04_route_monitoring.png` | The image is labelled Route Monitoring but displays Overview metrics and the ML panel. | Excluded as Route Monitoring evidence; it does not show the Route Monitoring page. |
+| `06_ml_dashboard.png` | The local pipeline is shown as available, live prediction as unavailable, and saved held-out metrics, dataset scope, comparison, and separate evidence categories are displayed. | Model inference from live vehicle observations or traffic API integration. |
 
-No real WhatsApp messages were sent. No live TomTom or Open-Meteo API call was made. No ML training or synthetic data generation occurred.
+No valid Route Monitoring screenshot, `05_route_map.png`, WhatsApp settings screenshot,
+or smaller-screen capture is available. The screenshots show a light, wide desktop
+layout; primary headings and metric values are readable, while secondary labels appear
+very pale. A Streamlit help prompt overlays the upper-right in several images. No
+screenshot was edited or fabricated. Five unnumbered files are duplicates of numbered
+captures (`overview.png`, `planwithai.png`, `myplan.png`, `route monitoring.png`, and
+`ml.png`) and are not part of the preferred evidence set. Original files remain intact.
+Because excluded images remain in this directory, do not stage the folder recursively;
+select only the individual evidence files that are approved for publication.
 
-## Fixes and files changed
+**Functional verification remains separate:** images do not establish button behavior,
+database writes, route/weather API success, WhatsApp consent/delivery, or completed
+workflows. No external API or message was triggered in this phase. The My Plans error
+shown in the old capture is addressed in code as described below; there is no
+post-fix browser capture verifying the duration-save workflow.
 
-No confirmed application bug was found that could safely be fixed from the available execution evidence. The browser and AppTest blockers are environment restrictions, not confirmed LifePilot defects. No backend, UI, dependency, API, model, or database changes were made. This audit added only `docs/review_evidence/FINAL_REVIEW_STATUS.md`.
+The captured exception came from Streamlit's read-only `FormSubmitter:` key being
+included in saved workspace widget state and restored after the corresponding widget
+had been created. `lifepilot/ui_navigation.py` now excludes these transient submitter
+keys from stashing and restoration, while editable duration keys remain preserved.
+Regression tests cover filtering/restoration of submitter state and duration-state
+round-tripping. The latest reported full suite is 411 passed; no post-fix browser
+interaction has been captured.
 
-## Known limitations and review blockers
+Latest reported full pytest result: 411 passed. This phase did not rerun the test suite.
+Earlier Python compilation and whitespace-check results remain historical checks and
+do not establish post-fix browser behavior.
 
-1. Browser screenshots and interactive page verification remain outstanding because this environment could not serve the local Streamlit app to the browser.
-2. The full user workflow still needs a manual browser run: create a Demo plan, edit/save it, and confirm it appears in My Plans.
-3. TomTom and Open-Meteo live service availability was not tested. Their application behavior was verified through mocked tests only.
-4. Ollama reachability could not be determined from this sandbox. Select Demo mode for a reliable review if local Ollama is unavailable.
-5. WhatsApp delivery, temporary-token validity, and custom-template approval remain unverified. Do not use the test-message button during the review unless you deliberately choose to send a real message.
-6. The in-app monitoring scheduler runs while Streamlit is open. Due persisted jobs may make real provider requests and may send alerts according to saved user consent/preferences. Do not treat opening the real workspace as a read-only review if due jobs are active.
+The demonstration sequence and evidence descriptions are in [`DEMO_GUIDE.md`](DEMO_GUIDE.md).
 
-## Run commands
+## Application sections
 
-From PowerShell in `D:\Vit_project\LifePilot`:
+| Section | Implementation evidence | Limitations |
+|---|---|---|
+| Overview | Screenshot `01_overview.png` shows the landing workspace and sidebar. | Metrics are not in this capture; screenshot does not test navigation. |
+| Plan with AI | Screenshot `02_plan_with_ai.png` shows a rendered Demo interview plan and task editor. | Save/persistence workflow not established by image. |
+| My Plans | `lifepilot/ui_navigation.py` excludes transient Streamlit form-submit keys from workspace-state persistence; regression tests passed in the latest reported suite. | The old screenshot shows the pre-fix exception. Post-fix duration saving has not been browser-verified. |
+| Route Monitoring | Route page implementation and mocked tests exist. | The image labelled `04_route_monitoring.png` is Overview content; no valid Route Monitoring screenshot or live TomTom request is available. |
+| Weather and future appointments | Open-Meteo parsing and appointment assessment have mocked tests. | No live forecast or future-trip refresh was requested. |
+| Route map | Route geometry and map-selection code/tests exist. | No route-map screenshot supplied; visual map rendering and alternatives remain unverified. |
+| WhatsApp settings and route sharing | Template payload, consent, confirmation, deduplication, and failure cases have mocked tests. | No Meta API call or message send was made; token validity and template approval were not checked. |
+| Chennai ML dashboard | Screenshot `06_ml_dashboard.png` shows model availability, held-out metrics, scope, and live-prediction-unavailable state. | No compatible live vehicle input feed is connected; screenshot is not a functional inference test. |
+
+## Saved ML experiment
+
+The saved metadata reports 112,659 source observations and 83,336 retained examples. The held-out chronological test metrics are:
+
+| Model | MAE (km/h) | RMSE (km/h) | R2 |
+|---|---:|---:|---:|
+| Linear Regression | 2.499863 | 3.423807 | 0.436690 |
+| Persistence baseline | 3.422546 | 4.636308 | -0.032936 |
+| Random Forest | 2.502527 | 3.427594 | 0.435443 |
+
+The model predicts next-observation speed for an individual vehicle. It is based on about 30 minutes of historical trajectories from one Saidapet road section on 13 February 2014. It is not a city-wide, route-duration, congestion, or day-ahead predictor. Compatible live vehicle observations are not connected, so live prediction remains unavailable.
+
+The dataset page and guide do not state an explicit redistribution license. Keep the raw workbooks and derived joblib artifact out of Git until reuse terms are clarified.
+
+## Metadata and utility-script publication review
+
+`models/ml_traffic/metadata.json` contains the dataset citation and source workbook
+names, geographic/date scope, aggregate counts, feature and target descriptions,
+evaluation results, and processing caveats. It contains no absolute local paths or
+credentials in the inspected content and does not contain row-level observations. It
+is suitable for academic review as descriptive experiment metadata only after the
+dataset reuse terms are clarified; keep it out of a public release until that review
+is complete. The raw workbooks and derived model artifact remain excluded.
+
+`scripts/diagnose_tomtom_destination.py` contains no embedded credential, but running
+it makes a live TomTom destination lookup and prints candidate address labels locally.
+Keep it out of the initial public set unless the live-request behavior and output
+privacy are deliberately documented and reviewed.
+
+`scripts/register_lifepilot_toast_shortcut.ps1` contains no API credential, but embeds
+an absolute local installation path and can replace a per-user Start Menu shortcut
+after confirmation. Keep it out of the initial public set until the path is made
+configurable and its Windows-specific replacement behavior is reviewed for general use.
+
+## Read-only database findings
+
+Both databases returned `ok` from SQLite `PRAGMA integrity_check`.
+
+- Goals database: 15 goals (7 active, 7 completed, 1 cancelled).
+- Monitoring database: 8 jobs (4 cancelled, 4 completed, 0 active), 10 plan-progress rows, and 0 pending replan suggestions.
+- WhatsApp notification event history: 4 rows (2 recorded SENT and 2 FAILED). SENT is the application's provider-acceptance state and does not confirm handset receipt.
+
+Addresses, coordinates, recipient numbers, and notification preference values were not displayed. Database access was read-only.
+
+## Security and Git snapshot
+
+The project-root `.env` exists and is ignored. Its values were not displayed. `.env.example` contains blank secret placeholders. The tracked-file check found no `.env`, SQLite database, raw workbook, or joblib artifact. `.gitignore` excludes these local files, as well as Streamlit secrets.
+
+At the audit snapshot:
+
+- Branch: `main`
+- Latest commit: `22996ca` (initial commit)
+- Working tree: dirty, with 27 modified tracked paths and 16 untracked status records
+- Staged files: 0
+- The local `origin/main` tracking ref matched the commit (0/0 ahead/behind); the remote was not contacted, so current GitHub synchronization was not independently verified.
+
+## Documentation and demonstration readiness
+
+The README, architecture, methodology, ML, setup, WhatsApp documentation, screenshot
+folder, and `DEMO_GUIDE.md` exist. The source Excel files are ignored and must be
+obtained manually from the Technion dataset page before retraining. The `.joblib` model
+is also ignored pending redistribution clarification. A clean checkout therefore
+does not automatically include those local assets.
+
+The retained screenshots provide limited desktop visual evidence for Overview, Plan
+with AI, and the Chennai ML panel. The My Plans capture is excluded because it shows
+the pre-fix error, and the image named Route Monitoring actually shows Overview.
+Responsive behavior, Route Monitoring, route-map rendering, route alternatives, and
+the full functional workflow remain unverified. The earlier review report's 319-test
+count and Git/database claims were stale and have been replaced with verified audit
+results.
+
+## Known limitations and recommended review sequence
+
+1. Do not claim Google Calendar synchronization; appointment parsing and planning are local.
+2. The My Plans duration-widget state fix has regression-test coverage. Verify duration
+   saving and persistence in a browser before claiming that interaction is browser-
+   verified. Capture Route Monitoring and a route map only when genuine, safe evidence
+   is available.
+3. Use Demo mode for planning demonstration unless Ollama is separately verified.
+4. No monitoring job is currently active. Create an explicitly opted-in demonstration job only when intended; do not imply monitoring is currently running.
+5. Treat TomTom, Open-Meteo, WhatsApp, and Windows toast delivery as not live-verified.
+6. Confirm Technion data/model reuse rights before publishing either workbooks or artifacts.
+7. Review modified and untracked Git files before staging. No stage, commit, or push was performed during this audit.
+
+## Local startup
+
+From PowerShell at the LifePilot repository root:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python -m streamlit run app.py
 ```
 
-The project `.env` is loaded automatically. Keep it private and do not include it in screenshots or source control.
-
-## Suggested review demonstration
-
-1. Open **Overview** and introduce the four workspaces.
-2. Open **Plan with AI**, keep **Demo mode**, enter a non-travel goal such as “Prepare for a Python interview,” and create the plan.
-3. Review and edit a task, then confirm the plan appears in **My Plans**; mark one task complete and show progress.
-4. Open **Route Monitoring** and show the ML experiment with its single-road, historical-data limitation.
-5. Explain that live route/forecast checks require their providers and that the Chennai ML estimate is not used as route travel time.
-6. Avoid route submission, monitoring refresh, or WhatsApp test-send during a no-side-effect demonstration unless you explicitly intend those external actions.
+The app loads project-root `.env` settings server-side. Keep credentials and local SQLite data private.

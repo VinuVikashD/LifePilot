@@ -182,8 +182,12 @@ def test_route_monitoring_ui_renders_selection_whatsapp_and_copy_options():
     )
     assert "def _render_route_sharing(" in source
     assert 'st.selectbox(\n        "Select a route (or click a line or map legend)"' in source
-    assert '"Share Route on WhatsApp"' in source
+    assert '"Send selected route to my WhatsApp"' in source
+    assert '"Confirm and send selected route"' in source
+    assert '"Share Route on WhatsApp"' not in source
     assert "Copy Navigation Link" in source
     assert "Copy Travel Summary" in source
     assert "_render_route_map_and_select(monitor_state, route_monitor_key)" in source
     assert "_render_route_sharing(monitor_state, route_monitor_key, selected_route)" in source
+    assert "route_share_config_missing_fields" in source
+    assert "invalidate_route_share_confirmation" in source

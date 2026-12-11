@@ -22,7 +22,14 @@ deadline-aware schedules, and confirmed travel plans.
   destination can be extracted into editable fields. Once origin and destination are
   explicitly confirmed, LifePilot combines TomTom future-departure estimates with
   Open-Meteo hourly forecasts at both ends of the trip. Persistent checks and Windows
-  alerts require separate opt-ins and use the existing in-app scheduler.
+  alerts require separate opt-ins and use the existing in-app scheduler. Appointment
+  parsing and planning use user-provided details; Google Calendar synchronization is
+  not implemented.
+- **Chennai Traffic ML Experiment:** Route Monitoring displays the saved Linear
+  Regression evaluation and compares it with persistence and Random Forest. The
+  historical model is scoped to individual vehicle speed on one Saidapet road section;
+  no compatible live vehicle observations are connected, so the app does not show a
+  live prediction or convert model output into route duration.
 
 See [future appointment travel analysis and alerts](docs/future-travel.md) for setup,
 provider limitations, and scheduler behavior.
@@ -87,6 +94,10 @@ The app does not reset or replace existing SQLite databases. See
 [`docs/methodology.md`](docs/methodology.md) for the ML dataset decision and evaluation
 plan.
 
-No trained traffic prediction model or ML-based adaptive replanning is currently
-available. Existing route-change suggestions use provider estimates and configured
-thresholds; the user must confirm any replanning change.
+The trained model and evaluation metadata are stored under `models/ml_traffic/`.
+The dashboard shows held-out chronological metrics from saved metadata and handles a
+missing or incompatible model artifact without crashing. The artifact is derived from
+research trajectories whose redistribution terms are not explicit; check the dataset
+terms before publishing it or the source workbooks. Vehicle-speed output remains
+separate from route estimates. Existing route-change suggestions use provider estimates
+and configured thresholds; the user must confirm any replanning change.

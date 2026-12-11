@@ -63,7 +63,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
     const oldLayer = parentElement.__lifepilotRouteMapLayer;
     if (oldLayer) oldLayer.remove();
     const group = L.featureGroup();
-    const markerSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40" viewBox="0 0 30 40"><path d="M15 1C7 1 1 7 1 15c0 10 14 24 14 24s14-14 14-24C29 7 23 1 15 1z" fill="#ff7b80" stroke="#fff" stroke-width="2"/><circle cx="15" cy="15" r="5" fill="#fff"/></svg>`;
+    const markerSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40" viewBox="0 0 30 40"><path d="M15 1C7 1 1 7 1 15c0 10 14 24 14 24s14-14 14-24C29 7 23 1 15 1z" fill="#2563EB" stroke="#fff" stroke-width="2"/><circle cx="15" cy="15" r="5" fill="#fff"/></svg>`;
     const icon = L.icon({iconUrl:`data:image/svg+xml,${encodeURIComponent(markerSvg)}`,
       iconSize:[30,40], iconAnchor:[15,40]});
     const origin = data.origin, destination = data.destination;

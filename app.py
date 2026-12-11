@@ -2,6 +2,7 @@
 
 import hashlib
 from datetime import date, datetime, time, timedelta
+from typing import Optional
 from zoneinfo import ZoneInfo
 import uuid
 
@@ -70,9 +71,30 @@ from lifepilot.routing.route_map import build_route_map_payload
 from lifepilot.routing.route_map_component import render_route_map
 from lifepilot.routing.whatsapp import (
     WhatsAppCloudSender,
-    WhatsAppDeliveryError,
     validate_recipient_number,
+    whatsapp_error_explanation,
     whatsapp_config_from_settings,
+)
+from lifepilot.routing.whatsapp_test_alerts import (
+    SIMULATED_ALERT_SCENARIOS,
+    build_simulated_alert,
+    build_simulated_route_update,
+    invalidate_stale_confirmation,
+    make_simulated_confirmation,
+    mask_recipient_number,
+    send_simulated_alert_once,
+)
+from lifepilot.routing.whatsapp_route_sharing import (
+    RouteShareOutcome,
+    cancel_route_share_confirmation,
+    invalidate_route_share_confirmation,
+    make_route_share_confirmation,
+    route_share_config_from_settings,
+    route_share_config_missing_fields,
+    route_share_confirmation_fingerprint,
+    route_share_message_preview,
+    record_route_share_outcome,
+    send_selected_route_once,
 )
 from lifepilot.overview import build_lifepilot_overview
 from lifepilot.travel import (
@@ -81,19 +103,23 @@ from lifepilot.travel import (
     parse_time,
     parse_travel_intent,
 )
-from lifepilot.weather import OpenMeteoWeatherProvider, WeatherProviderError
+from lifepilot.weather import (
+    HourlyWeatherForecast,
+    OpenMeteoWeatherProvider,
+    WeatherProviderError,
+)
 from lifepilot.future_travel import (
     FutureTravelAssessment,
     FutureTravelAssessmentError,
     FutureTravelService,
     parse_future_appointment,
 )
+from lifepilot.risk_engine import TravelRiskAssessment, assess_travel_risk
 from lifepilot.ml_traffic.dashboard import load_dashboard_summary as load_ml_traffic_dashboard_summary
 from lifepilot.sharing import (
     google_maps_directions_url,
     route_share_options,
     travel_summary_message,
-    whatsapp_click_to_chat_url,
 )
 
 
@@ -180,13 +206,12 @@ def _render_route_map_and_select(monitor_state: dict, route_key: str):
 def _render_route_sharing(
     monitor_state: dict, route_key: str, selected_route
 ) -> None:
-    """Share the exact route selected in the map or route selector."""
+    """Send only the exact selected route after a fresh, explicit confirmation."""
     recommendation = RouteRecommendation.model_validate(monitor_state["recommendation"])
     options = route_share_options(recommendation)
     if selected_route.label not in {option.label for option in options}:
         st.warning("Select a route returned by TomTom before sharing.")
         return
-    route_columns = st.columns([2, 1])
     try:
         origin = GeocodedLocation.model_validate(monitor_state.get("origin"))
         destination = GeocodedLocation.model_validate(monitor_state.get("destination"))
@@ -204,20 +229,221 @@ def _render_route_sharing(
             request=request,
             future_assessment=future_assessment,
         )
-        whatsapp_url = whatsapp_click_to_chat_url(summary)
+        full_preview = route_share_message_preview(summary)
     except (TypeError, ValueError, KeyError):
         st.warning("Confirm both locations and a valid route before sharing.")
         return
+    prefs = _monitoring_job_store().get_whatsapp_preferences()
+    recipient = prefs.get("recipient_number")
+    normalized_recipient = None
+    recipient_error = None
+    if recipient:
+        try:
+            normalized_recipient = validate_recipient_number(recipient)
+        except ValueError:
+            recipient_error = "The saved WhatsApp recipient is invalid. Update it in WhatsApp alert settings."
+    masked_recipient = mask_recipient_number(recipient)
+    settings = load_settings()
+    route_config = route_share_config_from_settings(settings)
+    config_missing = route_share_config_missing_fields(settings)
+    if not recipient or not prefs.get("recipient_verified"):
+        st.info(
+            "Send is unavailable until WhatsApp alert settings contain a saved, verified recipient."
+        )
+    elif not prefs.get("enabled") or not prefs.get("consent_confirmed"):
+        st.info(
+            "Enable WhatsApp alerts and confirm consent in WhatsApp alert settings before sending."
+        )
+    elif recipient_error:
+        st.warning(recipient_error)
+    if config_missing:
+        st.info(
+            "Route sharing uses the existing route_monitoring_update Utility template with "
+            "language en and exactly one text body parameter. Correct these existing alert "
+            "settings: " + ", ".join(config_missing) + "."
+        )
 
-    route_columns[1].link_button(
-        "Share Route on WhatsApp",
-        whatsapp_url,
-        use_container_width=True,
-    )
+    st.markdown("**Exact message preview**")
+    st.code(full_preview, language=None)
+    st.caption(f"Verified recipient: {masked_recipient}")
     st.caption(
-        "WhatsApp opens with the message filled in. Choose a recipient and send it yourself. "
-        "Google Maps may calculate a different route from the TomTom route selected above."
+        "Google Maps may calculate a different route from the TomTom route selected above. "
+        "The preview above is the exact text sent as the template parameter."
     )
+
+    if normalized_recipient is None:
+        recipient_fingerprint_value = "unavailable"
+    else:
+        recipient_fingerprint_value = normalized_recipient
+    prefs_stamp = (
+        prefs["updated_at"].isoformat() if prefs.get("updated_at") is not None else None
+    )
+    fingerprint = route_share_confirmation_fingerprint(
+        selected_route_label=selected_route.label,
+        message=full_preview,
+        recipient_number=recipient_fingerprint_value,
+        preferences_updated_at=prefs_stamp,
+    )
+    pending_key = f"_route_share_pending_{route_key}"
+    pending = st.session_state.get(pending_key)
+    if pending is not None:
+        current_pending = invalidate_route_share_confirmation(
+            pending, current_fingerprint=fingerprint
+        )
+        if current_pending is None:
+            st.session_state.pop(pending_key, None)
+            pending = None
+            st.info("The selected route or recipient settings changed. Review the new preview to continue.")
+
+    can_prepare = bool(
+        normalized_recipient
+        and prefs.get("recipient_verified")
+        and prefs.get("enabled")
+        and prefs.get("consent_confirmed")
+        and not config_missing
+    )
+    if st.button(
+        "Send selected route to my WhatsApp",
+        key=f"prepare_route_share_{route_key}",
+        disabled=not can_prepare,
+        use_container_width=True,
+    ):
+        pending = make_route_share_confirmation(
+            selected_route_label=selected_route.label,
+            message=full_preview,
+            preview_message=full_preview,
+            recipient_number=normalized_recipient,
+            preferences_updated_at=prefs_stamp,
+        )
+        st.session_state[pending_key] = pending
+
+    if pending:
+        # Refresh settings immediately before showing final confirmation. These
+        # checks do not mutate alert cooldowns or monitoring records.
+        live_prefs = _monitoring_job_store().get_whatsapp_preferences()
+        live_settings = load_settings()
+        live_recipient = live_prefs.get("recipient_number")
+        live_normalized = None
+        try:
+            live_normalized = validate_recipient_number(live_recipient or "")
+        except ValueError:
+            pass
+        live_stamp = (
+            live_prefs["updated_at"].isoformat()
+            if live_prefs.get("updated_at") is not None else None
+        )
+        live_fingerprint = route_share_confirmation_fingerprint(
+            selected_route_label=selected_route.label,
+            message=full_preview,
+            recipient_number=live_normalized or "unavailable",
+            preferences_updated_at=live_stamp,
+        )
+        if (
+            live_fingerprint != pending["fingerprint"]
+            or not live_prefs.get("enabled")
+            or not live_prefs.get("consent_confirmed")
+            or not live_prefs.get("recipient_verified")
+        ):
+            st.session_state.pop(pending_key, None)
+            pending = None
+            st.info("WhatsApp settings changed or consent is unavailable. Prepare a fresh confirmation after reviewing the settings.")
+
+    if pending:
+        st.warning("This action sends one real WhatsApp message through Meta.")
+        confirmed = st.checkbox(
+            "I confirm sending this exact selected route to my verified WhatsApp number.",
+            key=f"route_share_confirm_checkbox_{pending['confirmation_id']}",
+        )
+        send_col, cancel_col = st.columns(2)
+        used_ids = st.session_state.setdefault("_route_share_used_confirmations", set())
+        if send_col.button(
+            "Confirm and send selected route",
+            key=f"route_share_confirm_send_{pending['confirmation_id']}",
+            disabled=not confirmed or pending["confirmation_id"] in used_ids,
+            type="primary",
+        ):
+            current_prefs = _monitoring_job_store().get_whatsapp_preferences()
+            current_settings = load_settings()
+            current_config = route_share_config_from_settings(current_settings)
+            current_recipient = current_prefs.get("recipient_number")
+            try:
+                current_recipient_normalized = validate_recipient_number(
+                    current_recipient or ""
+                )
+            except ValueError:
+                current_recipient_normalized = "unavailable"
+            current_prefs_stamp = (
+                current_prefs["updated_at"].isoformat()
+                if current_prefs.get("updated_at") is not None else None
+            )
+            current_fingerprint = route_share_confirmation_fingerprint(
+                selected_route_label=selected_route.label,
+                message=full_preview,
+                recipient_number=current_recipient_normalized,
+                preferences_updated_at=current_prefs_stamp,
+            )
+            if (
+                current_fingerprint != pending["fingerprint"]
+                or route_share_config_missing_fields(current_settings)
+            ):
+                outcome = RouteShareOutcome(
+                    "DISABLED", error_category="route_or_whatsapp_settings_changed"
+                )
+            else:
+                outcome = send_selected_route_once(
+                    sender=WhatsAppCloudSender(current_config),
+                    recipient_number=current_recipient,
+                    message=pending["message"],
+                    confirmation_id=pending["confirmation_id"],
+                    used_confirmation_ids=used_ids,
+                    confirmed=bool(confirmed),
+                    recipient_verified=bool(current_prefs.get("recipient_verified")),
+                    alerts_enabled=bool(current_prefs.get("enabled")),
+                    consent_confirmed=bool(current_prefs.get("consent_confirmed")),
+                )
+            record_route_share_outcome(
+                st.session_state,
+                pending_key=pending_key,
+                result_key=f"_route_share_result_{route_key}",
+                fingerprint=fingerprint,
+                outcome=outcome,
+            )
+            pending = None
+        if pending is not None and cancel_col.button(
+            "Cancel route send", key=f"route_share_cancel_{pending['confirmation_id']}"
+        ):
+            cancel_route_share_confirmation(st.session_state, pending_key=pending_key)
+            pending = None
+            st.info("Route send cancelled. No message was sent.")
+
+    saved_result = st.session_state.get(f"_route_share_result_{route_key}")
+    last_outcome = (
+        saved_result.get("outcome")
+        if saved_result and saved_result.get("fingerprint") == fingerprint
+        else None
+    )
+    if last_outcome is not None:
+        if last_outcome.status == "ACCEPTED":
+            st.success("SENT — Meta accepted the selected-route message. This does not confirm device delivery.")
+        elif last_outcome.status == "FAILED":
+            details = [value for value in (
+                f"HTTP {last_outcome.http_status}" if last_outcome.http_status else None,
+                f"Meta code {last_outcome.meta_error_code}" if last_outcome.meta_error_code else None,
+                f"subcode {last_outcome.meta_error_subcode}" if last_outcome.meta_error_subcode else None,
+                last_outcome.error_category,
+                last_outcome.safe_detail,
+            ) if value]
+            st.error("FAILED — selected-route message was not accepted: " + ("; ".join(details) or "delivery failed"))
+            explanation = whatsapp_error_explanation(
+                last_outcome.error_category,
+                last_outcome.meta_error_code,
+                last_outcome.meta_error_subcode,
+            )
+            if explanation:
+                st.caption(explanation)
+        else:
+            st.warning("NOT SENT — " + (last_outcome.error_category or "sending is disabled"))
+
     with st.expander("Copy navigation link or travel summary"):
         st.markdown("**Copy Navigation Link** · use the copy icon on the link below.")
         st.code(maps_url, language=None)
@@ -238,10 +464,26 @@ def _render_whatsapp_notification_status() -> None:
         status_text += f" · {latest['error_category']}"
     if latest.get("provider_status_code") is not None:
         status_text += f" · HTTP {latest['provider_status_code']}"
+    if latest.get("provider_error_code") is not None:
+        provider_code = f" · Meta code {latest['provider_error_code']}"
+        if latest.get("provider_error_subcode") is not None:
+            provider_code += f"/{latest['provider_error_subcode']}"
+        status_text += provider_code
     st.caption(
         f"Last WhatsApp notification: {status_text} at {last_at} "
         f"({latest['category']})."
     )
+    if latest.get("provider_error_type"):
+        st.caption(f"Provider error type: {latest['provider_error_type']}")
+    if latest.get("provider_error_detail"):
+        st.caption(f"Provider detail: {latest['provider_error_detail']}")
+    explanation = whatsapp_error_explanation(
+        latest.get("error_category"),
+        latest.get("provider_error_code"),
+        latest.get("provider_error_subcode"),
+    )
+    if explanation:
+        st.caption(explanation)
 
 
 def _render_whatsapp_alert_settings() -> None:
@@ -315,49 +557,350 @@ def _render_whatsapp_alert_settings() -> None:
     _render_whatsapp_notification_status()
 
     if st.button("Send a test WhatsApp notification", key="whatsapp_send_test"):
-        latest_settings = store.get_whatsapp_preferences()
-        if not latest_settings["enabled"] or not latest_settings["consent_confirmed"]:
-            st.warning("Save settings and explicitly enable consent before sending a test.")
+        current = store.get_whatsapp_preferences()
+        recipient_number = current.get("recipient_number")
+        if not current["enabled"] or not current["consent_confirmed"]:
+            st.warning("Save settings and explicitly enable consent before continuing.")
+        elif not config.is_configured or not recipient_number:
+            st.error("Test was not prepared. Complete WhatsApp configuration and save a recipient first.")
+        elif (
+            config.template_name != "route_monitoring_update"
+            or config.template_language != "en"
+            or config.template_has_body_parameter is not True
+        ):
+            st.error("The test requires route_monitoring_update, language en, and one text parameter.")
         else:
-            sender = WhatsAppCloudSender(config)
-            recipient_number = latest_settings["recipient_number"] or config.recipient_number
-            test_signature = "test:" + uuid.uuid4().hex
+            st.session_state["_whatsapp_settings_test_pending"] = {
+                **make_simulated_confirmation(
+                    "congestion_increase", uuid.uuid4().hex
+                ),
+                "preferences_updated_at": (
+                    current["updated_at"].isoformat() if current["updated_at"] else None
+                ),
+            }
+
+    pending_test = st.session_state.get("_whatsapp_settings_test_pending")
+    latest_preferences = store.get_whatsapp_preferences()
+    latest_preferences_stamp = (
+        latest_preferences["updated_at"].isoformat()
+        if latest_preferences["updated_at"] else None
+    )
+    if pending_test and (
+        pending_test.get("preferences_updated_at") != latest_preferences_stamp
+        or not latest_preferences["enabled"]
+        or not latest_preferences["consent_confirmed"]
+    ):
+        st.session_state.pop("_whatsapp_settings_test_pending", None)
+        pending_test = None
+        st.info("WhatsApp settings changed. The previous test confirmation was cancelled.")
+    if pending_test:
+        st.markdown("**Exact test message**")
+        st.code(pending_test["message"], language=None)
+        st.caption(f"Recipient: {mask_recipient_number(latest_preferences['recipient_number'])}")
+        st.warning("Confirming sends one real WhatsApp test message through Meta.")
+        test_confirmed = st.checkbox(
+            "I confirm sending this exact test message to my saved number.",
+            key=f"whatsapp_settings_test_consent_{pending_test['confirmation_id']}",
+        )
+        send_col, cancel_col = st.columns(2)
+        if send_col.button(
+            "Confirm and send test message",
+            key=f"whatsapp_settings_test_send_{pending_test['confirmation_id']}",
+            disabled=not test_confirmed,
+            type="primary",
+        ):
+            current_config = whatsapp_config_from_settings(load_settings())
+            current = store.get_whatsapp_preferences()
+            used_ids = st.session_state.setdefault("_whatsapp_test_used_confirmations", set())
+            outcome = send_simulated_alert_once(
+                config=current_config,
+                recipient_number=current.get("recipient_number"),
+                route_update=pending_test["route_update"],
+                alerts_enabled=bool(current.get("enabled")),
+                consent_confirmed=bool(current.get("consent_confirmed")),
+                confirmed=bool(test_confirmed),
+                confirmation_id=pending_test["confirmation_id"],
+                used_confirmation_ids=used_ids,
+            )
             now = datetime.now().astimezone()
-            if not sender.config.is_configured or not recipient_number:
-                store.record_whatsapp_notification(
-                    "settings-test", "test", test_signature,
-                    status="DISABLED", now=now,
-                    error_category="configuration_missing",
-                )
-                st.error("Test was not sent. Complete server-side WhatsApp configuration first.")
+            status = (
+                "SENT" if outcome.status == "ACCEPTED"
+                else "FAILED" if outcome.status == "FAILED"
+                else "DISABLED"
+            )
+            store.record_whatsapp_notification(
+                "settings-test", "test",
+                "settings-test:" + pending_test["confirmation_id"],
+                status=status,
+                now=now,
+                error_category=outcome.error_category,
+                provider_message_id=outcome.provider_message_id,
+                provider_status_code=outcome.http_status,
+                provider_error_code=outcome.meta_error_code,
+                provider_error_subcode=outcome.meta_error_subcode,
+                provider_error_type=getattr(outcome, "provider_error_type", None),
+                provider_error_detail=outcome.safe_detail,
+            )
+            st.session_state.pop("_whatsapp_settings_test_pending", None)
+            if outcome.status == "ACCEPTED":
+                st.success("Meta accepted the test message. This does not confirm device delivery.")
             else:
-                try:
-                    test_result = sender.send(
-                        recipient_number,
-                        "LifePilot test notification. This message was requested from the settings page.",
-                    )
-                except WhatsAppDeliveryError as exc:
-                    store.record_whatsapp_notification(
-                        "settings-test", "test", test_signature,
-                        status="FAILED", now=now, error_category=exc.category,
-                        provider_status_code=exc.status_code,
-                    )
-                    st.error(f"WhatsApp test failed ({exc.category}).")
-                else:
-                    store.record_whatsapp_notification(
-                        "settings-test", "test", test_signature,
-                        status="SENT", now=now,
-                        provider_message_id=test_result.provider_message_id,
-                        provider_status_code=test_result.provider_status_code,
-                    )
-                    st.success(
-                        "Meta accepted the test message request. This does not confirm device delivery."
-                    )
-                st.rerun()
+                diagnostics = []
+                if outcome.http_status is not None:
+                    diagnostics.append(f"HTTP {outcome.http_status}")
+                if outcome.meta_error_code is not None:
+                    code = f"Meta code {outcome.meta_error_code}"
+                    if outcome.meta_error_subcode is not None:
+                        code += f"/{outcome.meta_error_subcode}"
+                    diagnostics.append(code)
+                if outcome.provider_error_type:
+                    diagnostics.append(outcome.provider_error_type)
+                if outcome.error_category:
+                    diagnostics.append(outcome.error_category)
+                if outcome.safe_detail:
+                    diagnostics.append(outcome.safe_detail)
+                st.error("Test message was not accepted: " + "; ".join(diagnostics))
+                explanation = whatsapp_error_explanation(
+                    outcome.error_category,
+                    outcome.meta_error_code,
+                    outcome.meta_error_subcode,
+                )
+                if explanation:
+                    st.caption(explanation)
+        if cancel_col.button(
+            "Cancel test message",
+            key=f"whatsapp_settings_test_cancel_{pending_test['confirmation_id']}",
+        ):
+            st.session_state.pop("_whatsapp_settings_test_pending", None)
+            st.info("Test cancelled. No WhatsApp message was sent.")
 
 
-def _render_future_travel_assessment(assessment: FutureTravelAssessment) -> None:
+def _render_whatsapp_test_alerts() -> None:
+    """Offer an isolated, explicitly confirmed simulated message send."""
+    st.subheader("WhatsApp Test Alerts")
+    st.caption(
+        "These fixed examples do not use TomTom, Open-Meteo, route records, or monitoring jobs. "
+        "If confirmed, one real WhatsApp template message will be sent through Meta. "
+        "Test alerts do not use or change automatic-alert cooldowns."
+    )
+
+    scenario = st.selectbox(
+        "Simulated scenario",
+        options=list(SIMULATED_ALERT_SCENARIOS),
+        format_func=lambda key: SIMULATED_ALERT_SCENARIOS[key],
+        key="whatsapp_simulated_alert_scenario",
+    )
+    message = build_simulated_alert(scenario)
+    st.markdown("**Message preview**")
+    st.code(message, language=None)
+
+    prefs = _monitoring_job_store().get_whatsapp_preferences()
+    settings = load_settings()
+    config = whatsapp_config_from_settings(settings)
+    recipient = prefs.get("recipient_number") or settings.whatsapp_recipient_number
+    st.caption(f"Recipient: {mask_recipient_number(recipient)}")
+
+    if config.missing_fields:
+        st.info(
+            "Sending is unavailable until server-side WhatsApp configuration is complete: "
+            + ", ".join(config.missing_fields)
+            + "."
+        )
+    elif not prefs.get("enabled") or not prefs.get("consent_confirmed"):
+        st.info(
+            "Sending is unavailable. Save WhatsApp settings with alerts enabled and explicit consent first."
+        )
+    elif not recipient:
+        st.info("Add and save your WhatsApp recipient in WhatsApp alert settings first.")
+
+    if st.button("Send Test Alert", key="whatsapp_simulated_send_prepare"):
+        if not prefs.get("enabled") or not prefs.get("consent_confirmed"):
+            st.warning("Enable WhatsApp alerts and save explicit consent before continuing.")
+        elif not config.is_configured or not recipient:
+            st.error("The configured WhatsApp sender or recipient is unavailable. No message was sent.")
+        elif (
+            config.template_name != "route_monitoring_update"
+            or config.template_language != "en"
+            or config.template_has_body_parameter is not True
+        ):
+            st.error(
+                "The test alert requires the configured route_monitoring_update template, "
+                "language en, and exactly one text body parameter. No message was sent."
+            )
+        else:
+            pending = make_simulated_confirmation(scenario, uuid.uuid4().hex)
+            pending["preferences_updated_at"] = (
+                prefs["updated_at"].isoformat() if prefs.get("updated_at") else None
+            )
+            st.session_state["_whatsapp_simulated_alert_pending"] = pending
+
+    preferences_stamp = (
+        prefs["updated_at"].isoformat() if prefs.get("updated_at") else None
+    )
+    if invalidate_stale_confirmation(
+        st.session_state, scenario, preferences_updated_at=preferences_stamp
+    ):
+        st.info(
+            "The selected scenario or saved WhatsApp settings changed, so the previous "
+            "confirmation was cancelled. Review the current preview and prepare a fresh confirmation."
+        )
+    pending = st.session_state.get("_whatsapp_simulated_alert_pending")
+    if not pending:
+        return
+
+    # Re-read the saved recipient and consent at confirmation time. Neither the
+    # recipient nor credentials are kept in pending Streamlit session state.
+    current_prefs = _monitoring_job_store().get_whatsapp_preferences()
+    current_settings = load_settings()
+    current_config = whatsapp_config_from_settings(current_settings)
+    current_recipient = (
+        current_prefs.get("recipient_number") or current_settings.whatsapp_recipient_number
+    )
+    st.markdown("**Exact message awaiting confirmation**")
+    st.code(pending["message"], language=None)
+    st.warning(
+        "This action will send one real WhatsApp message through Meta. Review the exact "
+        "message above and the masked recipient before confirming."
+    )
+    st.caption(f"Sending to: {mask_recipient_number(current_recipient)}")
+    confirm = st.checkbox(
+        "I understand this sends one real message to my configured WhatsApp number.",
+        key=f"whatsapp_simulated_confirm_checkbox_{pending['confirmation_id']}",
+    )
+    confirm_col, cancel_col = st.columns(2)
+    if confirm_col.button(
+        "Confirm and send one message",
+        key=f"whatsapp_simulated_confirm_{pending['confirmation_id']}",
+        disabled=not confirm,
+        type="primary",
+    ):
+        used_ids = st.session_state.setdefault("_whatsapp_simulated_used_confirmations", set())
+        outcome = send_simulated_alert_once(
+            config=current_config,
+            recipient_number=current_recipient,
+            route_update=pending["route_update"],
+            alerts_enabled=bool(current_prefs.get("enabled")),
+            consent_confirmed=bool(current_prefs.get("consent_confirmed")),
+            confirmed=True,
+            confirmation_id=pending["confirmation_id"],
+            used_confirmation_ids=used_ids,
+        )
+        st.session_state.pop("_whatsapp_simulated_alert_pending", None)
+        if outcome.status == "ACCEPTED":
+            st.success("Meta accepted the simulated test alert. This does not confirm handset delivery.")
+        else:
+            details = []
+            if outcome.http_status is not None:
+                details.append(f"HTTP {outcome.http_status}")
+            if outcome.meta_error_code is not None:
+                meta_code = f"Meta code {outcome.meta_error_code}"
+                if outcome.meta_error_subcode is not None:
+                    meta_code += f"/{outcome.meta_error_subcode}"
+                details.append(meta_code)
+            if outcome.error_category:
+                details.append(outcome.error_category)
+            if outcome.safe_detail:
+                details.append(outcome.safe_detail)
+            st.error("Test alert was not accepted" + (": " + "; ".join(details) if details else "."))
+            if outcome.user_facing_explanation:
+                st.caption(outcome.user_facing_explanation)
+    if cancel_col.button(
+        "Cancel test alert",
+        key=f"whatsapp_simulated_cancel_{pending['confirmation_id']}",
+    ):
+        st.session_state.pop("_whatsapp_simulated_alert_pending", None)
+        st.info("Test alert cancelled. No message was sent.")
+
+
+def _render_risk_evidence(assessment: TravelRiskAssessment) -> None:
+    """Display provider, model, and rule-based evidence independently."""
+    st.subheader("Decision-support evidence")
+    tomtom_column, weather_column, ml_column, schedule_column = st.columns(4)
+    if assessment.tomtom is None:
+        tomtom_column.markdown("**TomTom route context**")
+        tomtom_column.caption("No route estimate is available.")
+    else:
+        tomtom_column.markdown("**TomTom route estimate**")
+        tomtom_column.metric(
+            "Estimated duration",
+            f"{assessment.tomtom.estimated_duration_minutes} min",
+        )
+        if assessment.tomtom.traffic_delay_minutes is not None:
+            tomtom_column.caption(
+                f"Provider-reported traffic delay: "
+                f"{assessment.tomtom.traffic_delay_minutes} min."
+            )
+        tomtom_column.caption(assessment.tomtom.explanation)
+
+    weather_column.markdown("**Open-Meteo weather context**")
+    weather_column.metric("Forecast risk", assessment.weather.risk_level.upper())
+    weather_column.caption(assessment.weather.explanation)
+
+    ml = assessment.ml_vehicle_speed
+    ml_column.markdown("**Chennai ML vehicle-speed indicator**")
+    if ml.status == "available":
+        ml_column.metric(
+            "Observed → predicted vehicle speed",
+            f"{ml.observed_speed_mps:.2f} → {ml.predicted_speed_mps:.2f} m/s",
+            delta=f"{ml.predicted_speed_change_percent:+.1f}%",
+            delta_color="normal",
+        )
+        ml_column.caption(f"{ml.model_name}, version {ml.model_version}")
+        ml_column.caption(
+            "Prediction time: "
+            + ml.prediction_timestamp.astimezone().strftime("%Y-%m-%d %I:%M:%S %p %Z")
+        )
+        ml_column.caption(ml.explanation)
+        if ml.significant_slowdown:
+            ml_column.warning("Research indicator: predicted individual-vehicle slowdown.")
+    elif ml.status == "fallback":
+        ml_column.info("Persistence fallback · not an ML prediction")
+        ml_column.caption(ml.explanation)
+    else:
+        ml_column.info("ML prediction unavailable")
+        ml_column.caption(ml.explanation)
+    schedule_column.markdown("**Rule-based scheduling risk**")
+    scheduling = assessment.scheduling
+    if scheduling.feasibility == "feasible":
+        schedule_column.success("Appointment timing feasible")
+    elif scheduling.feasibility == "infeasible":
+        schedule_column.error("Appointment timing infeasible")
+    else:
+        schedule_column.info("No appointment deadline assessed")
+    schedule_column.caption(scheduling.explanation)
+    if scheduling.estimated_duration_minutes is not None:
+        schedule_column.caption(
+            f"Inputs: {scheduling.estimated_duration_minutes} min route + "
+            f"{scheduling.safety_buffer_minutes} min buffer."
+        )
+    if scheduling.appointment_at is not None:
+        schedule_column.caption(
+            "Appointment: "
+            + scheduling.appointment_at.astimezone().strftime("%Y-%m-%d %I:%M %p %Z")
+        )
+    if assessment.recommended_departure_at is not None:
+        st.markdown("**Departure recommendation**")
+        if assessment.departure_is_feasible is False:
+            st.error(assessment.departure_recommendation)
+        elif ml.significant_slowdown:
+            st.warning(assessment.departure_recommendation)
+        else:
+            st.info(assessment.departure_recommendation)
+        if assessment.departure_time_changed_by_ml:
+            st.error("Unexpected ML departure override was blocked.")
+
+
+def _render_future_travel_assessment(
+    assessment: FutureTravelAssessment,
+    route: Optional[RouteRecommendation] = None,
+) -> None:
     """Present route and weather evidence separately for an appointment."""
+    decision = assess_travel_risk(
+        route=route,
+        weather_assessment=assessment,
+        # No vehicle-level live observation feed exists; never synthesize model inputs.
+        ml_prediction=None,
+    )
     st.subheader("Future appointment travel analysis")
     st.caption(
         "LIVE · TomTom future-time route estimate and Open-Meteo hourly forecasts. "
@@ -379,13 +922,10 @@ def _render_future_travel_assessment(assessment: FutureTravelAssessment) -> None
         )
     st.markdown(f"**Weather risk: {assessment.weather_risk.upper()}**")
     st.text(assessment.weather_summary)
-    if not assessment.departure_is_feasible:
-        st.warning(assessment.recommendation)
-    else:
-        st.info(assessment.recommendation)
+    _render_risk_evidence(decision)
 
 
-def _render_destination_weather(monitor_state: dict, route_key: str) -> None:
+def _render_destination_weather(monitor_state: dict, route_key: str):
     """Offer a user-triggered live forecast for the already confirmed destination."""
     st.subheader("Destination weather")
     st.caption(
@@ -408,6 +948,10 @@ def _render_destination_weather(monitor_state: dict, route_key: str) -> None:
                 "temperature_c": forecast.temperature_c,
                 "precipitation_probability_percent": forecast.precipitation_probability_percent,
                 "weather_code": forecast.weather_code,
+                "precipitation_mm": forecast.precipitation_mm,
+                "cloud_cover_percent": forecast.cloud_cover_percent,
+                "wind_speed_kmh": forecast.wind_speed_kmh,
+                "visibility_m": forecast.visibility_m,
             }
         except WeatherProviderError as exc:
             st.session_state[state_key] = {"error": exc.user_message}
@@ -418,11 +962,21 @@ def _render_destination_weather(monitor_state: dict, route_key: str) -> None:
 
     saved = st.session_state.get(state_key)
     if not saved:
-        return
+        return None
     if saved.get("error"):
         st.warning(saved["error"])
-        return
+        return None
     forecast_time = datetime.fromisoformat(saved["forecast_time"])
+    forecast = HourlyWeatherForecast(
+        forecast_time=forecast_time,
+        temperature_c=saved.get("temperature_c"),
+        precipitation_probability_percent=saved.get("precipitation_probability_percent"),
+        weather_code=saved.get("weather_code"),
+        precipitation_mm=saved.get("precipitation_mm"),
+        cloud_cover_percent=saved.get("cloud_cover_percent"),
+        wind_speed_kmh=saved.get("wind_speed_kmh"),
+        visibility_m=saved.get("visibility_m"),
+    )
     st.info(
         f"LIVE · Open-Meteo hourly forecast for {forecast_time.strftime('%Y-%m-%d %I:%M %p').lstrip('0')} local time."
     )
@@ -439,6 +993,7 @@ def _render_destination_weather(monitor_state: dict, route_key: str) -> None:
     )
     if saved.get("weather_code") is not None:
         st.caption(f"Open-Meteo weather code: {saved['weather_code']}")
+    return forecast
 
 
 def _traffic_monitoring_service(provider):
@@ -790,7 +1345,7 @@ def _cached_chennai_ml_dashboard_summary() -> dict:
     return load_ml_traffic_dashboard_summary()
 
 
-def _render_chennai_traffic_ml_experiment() -> None:
+def _render_chennai_traffic_ml_experiment_legacy() -> None:
     """Show read-only model metadata and held-out metrics on Route Monitoring."""
     st.subheader("Chennai Traffic ML Experiment")
     result = _cached_chennai_ml_dashboard_summary()
@@ -855,6 +1410,116 @@ def _render_chennai_traffic_ml_experiment() -> None:
     st.caption(
         "No sample prediction is shown because LifePilot has no observed vehicle-state "
         "input stream for this experiment; no input values or predictions are fabricated."
+    )
+
+
+def _render_chennai_traffic_ml_experiment() -> None:
+    """Show saved model evaluation and honest prediction availability."""
+    st.subheader("Chennai Traffic ML Experiment")
+    result = _cached_chennai_ml_dashboard_summary()
+    summary = result.get("summary")
+    if not summary:
+        st.info(result.get("message") or "The Chennai traffic experiment is unavailable.")
+        return
+
+    metrics = summary["metrics"]
+    selected = metrics[summary["model_name"]]
+    collection_date = date.fromisoformat(summary["collection_date"]).strftime("%d %B %Y")
+    st.markdown("### Model and held-out evaluation")
+    columns = st.columns(5)
+    columns[0].metric("Selected model", summary["model_name"])
+    columns[1].metric("Model artifact", "Available" if result.get("model_available") else "Unavailable")
+    columns[2].metric("Prediction availability", "Unavailable")
+    columns[3].metric("Test MAE", f"{selected['mae_kmh']:.3f} km/h")
+    columns[4].metric("Test RMSE", f"{selected['rmse_kmh']:.3f} km/h")
+    st.metric("Held-out test R²", f"{selected['r2']:.3f}")
+
+    st.markdown("### Dataset and experiment")
+    st.write(
+        f"**Dataset location:** {summary['location']} · **Collected:** {collection_date} · "
+        f"**Source observations:** {summary['source_observations']:,} · "
+        f"**Valid examples:** {summary['valid_examples']:,}"
+    )
+    st.write(f"**Source:** {summary['dataset_source']}.")
+    st.write(f"**Coverage:** {summary['dataset_description']}.")
+    st.write(f"**Target:** {summary['target_definition']}")
+    st.write(
+        f"**Prediction horizon:** approximately {summary['prediction_horizon_seconds']:.1f} "
+        "seconds after feature availability."
+    )
+    st.write(
+        f"**Chronological split:** {summary['split_method']}. Training: {summary['training_rows']:,} rows; "
+        f"held-out test: {summary['test_rows']:,} rows ({summary['test_fraction_of_timeline']:.0%} "
+        "of the distinct timestamp timeline)."
+    )
+    st.caption(
+        f"Train target range: {summary['train_target_start']} to {summary['train_target_end']} · "
+        f"Test boundary: {summary['test_start_boundary']} · "
+        f"Test target range: {summary['test_target_start']} to {summary['test_target_end']}"
+    )
+
+    comparison_rows = []
+    for model_name in ("Persistence baseline", "Linear Regression", "Random Forest"):
+        model_metrics = metrics[model_name]
+        comparison_rows.append({
+            "Model": model_name,
+            "Test MAE (km/h)": round(model_metrics["mae_kmh"], 3),
+            "Test RMSE (km/h)": round(model_metrics["rmse_kmh"], 3),
+            "Test R²": round(model_metrics["r2"], 3),
+        })
+    st.dataframe(comparison_rows, hide_index=True, use_container_width=True)
+    st.caption(
+        "All comparison rows use the same untouched chronological test set. The choice between "
+        f"Linear Regression and Random Forest used an earlier validation window ({summary['selection_method']}); "
+        f"cutoff {summary['validation_cutoff']}."
+    )
+    if summary.get("validation_metrics"):
+        validation_rows = [{
+            "Validation model": name,
+            "Validation MAE (km/h)": round(values["mae_kmh"], 3),
+            "Validation RMSE (km/h)": round(values["rmse_kmh"], 3),
+            "Validation R²": round(values["r2"], 3),
+        } for name, values in summary["validation_metrics"].items()]
+        with st.expander("Model selection validation (not final test metrics)"):
+            st.dataframe(validation_rows, hide_index=True, use_container_width=True)
+    st.write(
+        "**Model selection:** Linear Regression was selected on the inner chronological validation window, "
+        "not on final test results. On this held-out slice it slightly outperformed Random Forest and "
+        "both ML models outperformed the persistence baseline."
+    )
+    if not result.get("model_available"):
+        st.warning(result.get("model_status_message", "Saved model artifact is unavailable."))
+
+    st.markdown("### Prediction and risk visualization")
+    st.info(summary["prediction_status_message"])
+    st.caption(
+        "Observed and predicted vehicle speed, prediction status, and ML risk findings are displayed only "
+        "when a validated individual-vehicle record is supplied. No compatible live vehicle observations "
+        "are connected, so no live prediction chart or value is shown. A persistence fallback, if supplied, "
+        "is labeled separately and is not an ML prediction."
+    )
+    evidence = st.columns(4)
+    evidence[0].markdown("**ML predictive evidence**")
+    evidence[0].caption("Unavailable without compatible vehicle-level inputs.")
+    evidence[1].markdown("**TomTom live traffic**")
+    evidence[1].caption("Route estimate and provider traffic delay are separate from this model.")
+    evidence[2].markdown("**Open-Meteo weather**")
+    evidence[2].caption("Forecast risk is a separate source and is not an ML feature.")
+    evidence[3].markdown("**Rule-based scheduling risks**")
+    evidence[3].caption("Appointment feasibility uses the route estimate and configured buffer.")
+
+    with st.expander("Model schema, attribution, and preprocessing"):
+        st.write(", ".join(summary["feature_names"]))
+        st.caption(summary["processing_caveat"])
+        st.caption(f"Attribution: {summary['attribution']}")
+        st.caption(f"Dataset terms: {summary['license']}")
+    st.caption(
+        f"Study coverage: {summary['geographic_coverage']} · Source files: {', '.join(summary['source_files'])}"
+    )
+    st.warning(
+        "Historical single-road-section research experiment from 13 February 2014. This is not a city-wide Chennai traffic model. "
+        "It does not predict route duration, traffic volume, congestion, appointments, or replanning. "
+        "The held-out period is a later slice of this same session, not a different day, road, or season."
     )
 
 
@@ -1333,18 +1998,179 @@ st.set_page_config(page_title="LifePilot", page_icon="🧭", layout="wide")
 st.markdown(
     """
     <style>
+    :root {
+        --lp-page: #F5F8FC;
+        --lp-card: #FFFFFF;
+        --lp-primary: #2563EB;
+        --lp-accent: #0D9488;
+        --lp-text: #25364A;
+        --lp-muted: #64748B;
+        --lp-border: #E2E8F0;
+        --lp-success: #16A34A;
+        --lp-warning: #D97706;
+        --lp-error: #DC2626;
+        --lp-shadow: 0 2px 8px rgba(37, 54, 74, .06);
+    }
+    html, body, .stApp, [data-testid="stAppViewContainer"] {
+        background: var(--lp-page);
+        color: var(--lp-text);
+    }
+    [data-testid="stHeader"] {
+        background: rgba(245, 248, 252, .96);
+    }
+    [data-testid="stMain"] {
+        color: var(--lp-text);
+    }
     [data-testid="stMainBlockContainer"] {
         width: 100%;
         max-width: none !important;
+        min-width: 0;
         box-sizing: border-box;
         padding-left: clamp(1rem, 2vw, 2rem);
         padding-right: clamp(1rem, 2vw, 2rem);
+        padding-top: clamp(1rem, 2vw, 1.75rem);
+        padding-bottom: 2rem;
+    }
+    [data-testid="stSidebar"] {
+        background: var(--lp-card);
+        border-right: 1px solid var(--lp-border);
+    }
+    [data-testid="stSidebarContent"] {
+        padding: 1.1rem .85rem;
+    }
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] p {
+        color: var(--lp-text);
+    }
+    h1, h2, h3, h4, h5, h6 {
+        color: var(--lp-text);
+        letter-spacing: -.02em;
+        line-height: 1.25;
+    }
+    [data-testid="stCaptionContainer"], small, .stCaption {
+        color: var(--lp-muted);
+    }
+    [data-testid="stMarkdownContainer"] a {
+        color: var(--lp-primary);
     }
     [data-testid="stHorizontalBlock"] {
         gap: clamp(.75rem, 1.4vw, 1.5rem);
     }
+    [data-testid="stVerticalBlockBorderWrapper"],
+    [data-testid="stMetric"] {
+        background: var(--lp-card);
+        border: 1px solid var(--lp-border);
+        border-radius: 12px;
+        box-shadow: var(--lp-shadow);
+    }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        padding: .85rem 1rem;
+    }
+    [data-testid="stMetric"] {
+        padding: .85rem 1rem;
+    }
+    [data-testid="stMetricLabel"], [data-testid="stMetricDelta"] {
+        color: var(--lp-muted);
+    }
+    [data-testid="stMetricValue"] {
+        color: var(--lp-text);
+        font-weight: 650;
+    }
+    [data-testid="stForm"] {
+        background: var(--lp-card);
+        border: 1px solid var(--lp-border);
+        border-radius: 12px;
+        padding: 1rem;
+        box-shadow: var(--lp-shadow);
+    }
+    [data-testid="stExpander"] {
+        background: var(--lp-card);
+        border: 1px solid var(--lp-border);
+        border-radius: 10px;
+        overflow: hidden;
+    }
+    [data-testid="stExpander"] summary {
+        color: var(--lp-text);
+    }
+    [data-testid="stTabs"] [role="tablist"] {
+        gap: .35rem;
+        border-bottom: 1px solid var(--lp-border);
+    }
+    [data-testid="stTabs"] button[role="tab"] {
+        color: var(--lp-muted);
+        border-radius: 8px 8px 0 0;
+    }
+    [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
+        color: var(--lp-primary);
+        border-bottom-color: var(--lp-primary);
+    }
+    button[kind="primary"], [data-testid="stBaseButton-primary"] {
+        background: var(--lp-primary);
+        border-color: var(--lp-primary);
+        color: #FFFFFF;
+        border-radius: 8px;
+        font-weight: 600;
+    }
+    button[kind="secondary"], [data-testid="stBaseButton-secondary"] {
+        background: #FFFFFF;
+        border: 1px solid var(--lp-border);
+        color: var(--lp-text);
+        border-radius: 8px;
+        font-weight: 550;
+    }
+    button[kind="primary"]:hover, [data-testid="stBaseButton-primary"]:hover {
+        background: #1D4ED8;
+        border-color: #1D4ED8;
+        color: #FFFFFF;
+    }
+    button[kind="secondary"]:hover, [data-testid="stBaseButton-secondary"]:hover {
+        border-color: var(--lp-primary);
+        color: var(--lp-primary);
+    }
+    [data-baseweb="input"] > div,
+    [data-baseweb="textarea"] > div,
+    [data-baseweb="select"] > div,
+    [data-testid="stDateInput"] input,
+    [data-testid="stTimeInput"] input {
+        background: #FFFFFF;
+        border-color: var(--lp-border);
+        border-radius: 8px;
+        color: var(--lp-text);
+    }
+    [data-baseweb="input"] input,
+    [data-baseweb="textarea"] textarea,
+    [data-baseweb="select"] input {
+        color: var(--lp-text);
+    }
+    [data-baseweb="input"] > div:focus-within,
+    [data-baseweb="textarea"] > div:focus-within,
+    [data-baseweb="select"] > div:focus-within {
+        border-color: var(--lp-primary);
+        box-shadow: 0 0 0 1px var(--lp-primary);
+    }
     [data-testid="stDataFrame"], [data-testid="stTable"] {
         width: 100%;
+        background: var(--lp-card);
+        border: 1px solid var(--lp-border);
+        border-radius: 10px;
+        overflow: hidden;
+    }
+    [data-testid="stCodeBlock"] pre {
+        background: #F8FAFC;
+        border: 1px solid var(--lp-border);
+        border-radius: 8px;
+        color: var(--lp-text);
+    }
+    [data-testid="stAlert"] {
+        border-radius: 10px;
+        border: 1px solid var(--lp-border);
+    }
+    [data-testid="stProgress"] > div > div {
+        background: var(--lp-primary);
+    }
+    [data-testid="stHorizontalBlock"] {
+        min-width: 0;
     }
     @media (max-width: 760px) {
         [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
@@ -1411,6 +2237,7 @@ if page_has_section(selected_page, "route_overview"):
     _render_chennai_traffic_ml_experiment()
     _render_persistent_monitoring_jobs()
     _render_whatsapp_alert_settings()
+    _render_whatsapp_test_alerts()
 
 with st.sidebar:
     st.subheader("Run mode")
@@ -2535,15 +3362,34 @@ if (
             _render_future_travel_assessment(
                 FutureTravelAssessment.model_validate(
                     monitor_state["future_assessment"]
-                )
+                ),
+                current_recommendation,
             )
         else:
             st.error(
                 "Future appointment analysis is unavailable. "
                 + str(monitor_state.get("future_analysis_error") or "Try again later.")
             )
+            _render_risk_evidence(
+                assess_travel_risk(route=current_recommendation)
+            )
     else:
-        _render_destination_weather(monitor_state, route_monitor_key)
+        forecast = _render_destination_weather(monitor_state, route_monitor_key)
+        settings = load_settings()
+        _render_risk_evidence(
+            assess_travel_risk(
+                route=current_recommendation,
+                weather_forecast=forecast,
+                weather_thresholds={
+                    "rain_risk_percent": settings.future_travel_rain_risk_percent,
+                    "wind_risk_kmh": settings.future_travel_wind_risk_kmh,
+                    "visibility_risk_meters": settings.future_travel_visibility_risk_meters,
+                    "high_rain_risk_percent": settings.future_travel_high_rain_risk_percent,
+                    "precipitation_risk_mm": settings.future_travel_precipitation_risk_mm,
+                    "high_precipitation_risk_mm": settings.future_travel_high_precipitation_risk_mm,
+                },
+            )
+        )
     if monitor_state.get("last_check"):
         latest_check = TrafficCheckResult.model_validate(monitor_state["last_check"])
         if latest_check.status == "unavailable":

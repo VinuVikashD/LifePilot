@@ -258,7 +258,11 @@ def test_invalid_template_configuration_is_rejected_without_request(
 
 
 @pytest.mark.parametrize(
-    ("status", "expected"), [(401, "authentication_failed"), (429, "rate_limited")]
+    ("status", "expected"), [
+        (401, "authentication_failed"),
+        (403, "permissions_error"),
+        (429, "rate_limited"),
+    ]
 )
 def test_cloud_sender_sanitizes_authentication_and_rate_limit_errors(status, expected):
     def opener(request, timeout):
@@ -271,6 +275,58 @@ def test_cloud_sender_sanitizes_authentication_and_rate_limit_errors(status, exp
     assert exc_info.value.category == expected
     assert "mock-secret-token" not in str(exc_info.value)
     assert "private" not in str(exc_info.value)
+
+
+def test_authentication_error_preserves_sanitized_meta_code_and_expiry_detail():
+    def opener(request, timeout):
+        response = {
+            "error": {
+                "message": (
+                    "Error validating access token: session expired; "
+                    "token=mock-secret-token recipient=+919876543210 "
+                    "phone=123456 text=Private alert detail "
+                    "url=https://graph.facebook.com/private"
+                ),
+                "type": "OAuthException",
+                "code": 190,
+                "error_subcode": 463,
+                "fbtrace_id": "trace-do-not-display",
+            }
+        }
+        raise HTTPError(
+            request.full_url, 401, "Unauthorized", {},
+            io.BytesIO(json.dumps(response).encode("utf-8")),
+        )
+
+    with pytest.raises(WhatsAppDeliveryError) as exc_info:
+        WhatsAppCloudSender(_config(), opener=opener).send(
+            "+919876543210", "Private alert detail"
+        )
+    error = exc_info.value
+    assert error.category == "authentication_failed"
+    assert error.status_code == 401
+    assert error.provider_error_code == 190
+    assert error.provider_error_subcode == 463
+    assert error.provider_error_type == "OAuthException"
+    assert "session expired" in error.safe_detail
+    assert "mock-secret-token" not in error.safe_detail
+    assert "919876543210" not in error.safe_detail
+    assert "123456" not in error.safe_detail
+    assert "Private alert detail" not in error.safe_detail
+    assert "graph.facebook.com" not in error.safe_detail
+    assert "trace-do-not-display" not in error.safe_detail
+
+
+def test_authentication_error_without_json_body_remains_safely_classified():
+    def opener(request, timeout):
+        raise HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO(b"not-json"))
+
+    with pytest.raises(WhatsAppDeliveryError) as exc_info:
+        WhatsAppCloudSender(_config(), opener=opener).send(
+            "+919876543210", "alert"
+        )
+    assert exc_info.value.category == "authentication_failed"
+    assert exc_info.value.safe_detail is None
 
 
 def test_cloud_sender_handles_timeouts_and_missing_credentials_without_request():
@@ -352,6 +408,25 @@ def test_traffic_alert_uses_measured_duration_change_and_appointment_departure()
     )
     assert departure_only is not None
     assert "Recommended departure changed" in departure_only.message
+
+
+def test_traffic_alert_includes_significant_alternative_route_context():
+    alternative = RouteAlternative(
+        label="Alternative 1", estimated_duration_minutes=35,
+        distance_kilometers=18.2,
+    )
+    alert = format_traffic_alert(
+        TrafficCheckResult(
+            status="replan", message="Alternative is faster", checked_at=NOW,
+            previous_recommendation=_recommendation(),
+            recommended_alternative=alternative,
+        )
+    )
+    assert alert is not None
+    assert alert.category == "traffic"
+    assert "Alternative 1" in alert.message
+    assert "35 minutes" in alert.message
+    assert "18.2 km" in alert.message
 
 
 def test_sqlite_preferences_consent_event_status_and_dedup_cooldown(tmp_path):
@@ -437,16 +512,57 @@ def test_worker_respects_opt_in_and_deduplicates_successful_alerts(tmp_path):
     store.save_whatsapp_preferences(
         recipient_number="+919876543210", enabled=False, consent_confirmed=False,
         recipient_verified=False, weather_enabled=False, traffic_enabled=True, appointments_enabled=True,
-        now=NOW + timedelta(minutes=40),
+        now=NOW + timedelta(minutes=70),
     )
     store.clear_whatsapp_alert_condition(job.job_id, "traffic")
     new_alert = alert.__class__(category="traffic", signature="traffic:90->130", message="alert")
     assert _deliver_whatsapp_alert(
         store, job, new_alert, sender=sender,
-        now=NOW + timedelta(minutes=40), cooldown_minutes=30,
+        now=NOW + timedelta(minutes=70), cooldown_minutes=30,
     ) == (0, 0)
     assert len(sender.calls) == 1
     assert store.latest_whatsapp_notification(job.job_id)["status"] == "DISABLED"
+
+
+def test_worker_uses_saved_sixty_minute_cooldown_for_changed_traffic_condition(tmp_path):
+    store = SQLiteMonitoringJobStore(tmp_path / "cooldown.sqlite3")
+    store.save_whatsapp_preferences(
+        recipient_number="+919876543210", enabled=True, consent_confirmed=True,
+        recipient_verified=True, weather_enabled=False, traffic_enabled=True,
+        appointments_enabled=True, cooldown_minutes=60, now=NOW,
+    )
+    job = SimpleNamespace(job_id="cooldown-job", job_kind="route")
+
+    class FakeSender:
+        config = SimpleNamespace(is_configured=True, recipient_number=None)
+
+        def __init__(self):
+            self.calls = []
+
+        def send(self, recipient, message):
+            self.calls.append((recipient, message))
+            return SimpleNamespace(provider_message_id="wamid.mock")
+
+    sender = FakeSender()
+
+    def alert(duration):
+        return format_traffic_alert(
+            TrafficCheckResult(
+                status="replan", message="increased", checked_at=NOW,
+                previous_recommendation=_recommendation(),
+                previous_duration_minutes=60, latest_duration_minutes=duration,
+                significant_duration_increase=True,
+            )
+        )
+
+    assert _deliver_whatsapp_alert(
+        store, job, alert(75), sender=sender, now=NOW, cooldown_minutes=5
+    ) == (1, 0)
+    assert _deliver_whatsapp_alert(
+        store, job, alert(85), sender=sender,
+        now=NOW + timedelta(minutes=30), cooldown_minutes=5,
+    ) == (0, 0)
+    assert len(sender.calls) == 1
 
 
 def test_worker_records_missing_configuration_and_delivery_failure_safely(tmp_path):
@@ -495,3 +611,10 @@ def test_route_monitoring_page_contains_separate_whatsapp_settings_and_test_acti
     assert "Send a test WhatsApp notification" in app_source
     assert "I received the LifePilot test message" in app_source
     assert "Save Route on WhatsApp" not in app_source
+    assert "latest.get(\"provider_error_code\")" in app_source
+    assert "outcome.meta_error_code" in app_source
+    assert "outcome.safe_detail" in app_source
+    test_action = app_source.split(
+        'if st.button("Send a test WhatsApp notification"', 1
+    )[1].split("def _render_future_travel_assessment", 1)[0]
+    assert "st.rerun()" not in test_action

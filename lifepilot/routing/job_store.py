@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -34,6 +35,21 @@ def _aware_utc(value: datetime, *, field_name: str) -> datetime:
 
 def _iso(value: datetime) -> str:
     return _aware_utc(value, field_name="timestamp").isoformat()
+
+
+def _sanitize_whatsapp_error_detail(value: Optional[str]) -> Optional[str]:
+    """Bound provider diagnostics and remove common credential/personal-data forms."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    detail = value[:1200]
+    detail = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [redacted]", detail)
+    detail = re.sub(r"(?i)https?://\S+", "[URL omitted]", detail)
+    detail = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[email omitted]", detail)
+    detail = re.sub(r"\b(?:EA[A-Za-z0-9]{20,}|[A-Za-z0-9_-]{40,})\b", "[token omitted]", detail)
+    detail = re.sub(r"(?<!\w)\+?\d[\d\s().-]{6,}\d(?!\w)", "[number omitted]", detail)
+    detail = re.sub(r"[\x00-\x1f\x7f]", " ", detail)
+    detail = re.sub(r"\s+", " ", detail).strip()
+    return detail[:360] or None
 
 
 @dataclass(frozen=True)
@@ -216,7 +232,11 @@ class SQLiteMonitoringJobStore:
                     accepted_at TEXT,
                     error_category TEXT,
                     provider_message_id TEXT,
-                    provider_status_code INTEGER
+                    provider_status_code INTEGER,
+                    provider_error_code INTEGER,
+                    provider_error_subcode INTEGER,
+                    provider_error_type TEXT,
+                    provider_error_detail TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_whatsapp_events_recent
                     ON whatsapp_notification_events(attempted_at DESC);
@@ -232,6 +252,18 @@ class SQLiteMonitoringJobStore:
                     "ALTER TABLE whatsapp_notification_events "
                     "ADD COLUMN provider_status_code INTEGER"
                 )
+                whatsapp_columns.add("provider_status_code")
+            for column, declaration in (
+                ("provider_error_code", "INTEGER"),
+                ("provider_error_subcode", "INTEGER"),
+                ("provider_error_type", "TEXT"),
+                ("provider_error_detail", "TEXT"),
+            ):
+                if column not in whatsapp_columns:
+                    connection.execute(
+                        f"ALTER TABLE whatsapp_notification_events "
+                        f"ADD COLUMN {column} {declaration}"
+                    )
             preference_columns = {
                 row["name"] for row in connection.execute(
                     "PRAGMA table_info(whatsapp_alert_preferences)"
@@ -664,6 +696,10 @@ class SQLiteMonitoringJobStore:
         now: datetime, error_category: Optional[str] = None,
         provider_message_id: Optional[str] = None,
         provider_status_code: Optional[int] = None,
+        provider_error_code: Optional[int] = None,
+        provider_error_subcode: Optional[int] = None,
+        provider_error_type: Optional[str] = None,
+        provider_error_detail: Optional[str] = None,
     ) -> None:
         """Append safe delivery state and update dedupe/cooldown state atomically."""
         if status not in {"SENT", "FAILED", "DISABLED"}:
@@ -674,11 +710,17 @@ class SQLiteMonitoringJobStore:
             connection.execute(
                 """INSERT INTO whatsapp_notification_events (
                     event_id,job_id,category,signature,status,attempted_at,
-                    accepted_at,error_category,provider_message_id,provider_status_code
-                ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    accepted_at,error_category,provider_message_id,provider_status_code,
+                    provider_error_code,provider_error_subcode,provider_error_type,
+                    provider_error_detail
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (uuid.uuid4().hex, job_id, category, signature, status,
                  attempted, accepted, error_category, provider_message_id,
-                 provider_status_code),
+                 provider_status_code,
+                 provider_error_code if isinstance(provider_error_code, int) and not isinstance(provider_error_code, bool) else None,
+                 provider_error_subcode if isinstance(provider_error_subcode, int) and not isinstance(provider_error_subcode, bool) else None,
+                 provider_error_type[:48] if isinstance(provider_error_type, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", provider_error_type) else None,
+                 _sanitize_whatsapp_error_detail(provider_error_detail)),
             )
             connection.execute(
                 """INSERT INTO whatsapp_alert_conditions (
@@ -696,6 +738,21 @@ class SQLiteMonitoringJobStore:
                     attempted if status != "DISABLED" else None,
                     accepted,
                 ),
+            )
+
+    def record_whatsapp_dry_run_condition(
+        self, job_id: str, category: str, signature: str, *, now: datetime,
+    ) -> None:
+        """Update dedupe/cooldown state for a dry-run without recording delivery."""
+        attempted = _iso(now)
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO whatsapp_alert_conditions (
+                    job_id,category,active_signature,last_attempt_at,last_sent_at
+                ) VALUES (?,?,?,?,NULL) ON CONFLICT(job_id,category) DO UPDATE SET
+                    active_signature=excluded.active_signature,
+                    last_attempt_at=excluded.last_attempt_at""",
+                (job_id, category, signature, attempted),
             )
 
     def clear_whatsapp_alert_condition(self, job_id: str, category: str) -> None:
@@ -725,6 +782,10 @@ class SQLiteMonitoringJobStore:
             "accepted_at": datetime.fromisoformat(row["accepted_at"]) if row["accepted_at"] else None,
             "error_category": row["error_category"],
             "provider_status_code": row["provider_status_code"],
+            "provider_error_code": row["provider_error_code"],
+            "provider_error_subcode": row["provider_error_subcode"],
+            "provider_error_type": row["provider_error_type"],
+            "provider_error_detail": row["provider_error_detail"],
         }
 
     def notification_permitted(

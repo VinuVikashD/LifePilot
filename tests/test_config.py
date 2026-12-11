@@ -48,6 +48,20 @@ def test_process_environment_takes_precedence_over_project_env(
     assert settings.ollama_model == "process-env-model"
 
 
+def test_whatsapp_access_token_loads_from_environment_without_exposing_repr(monkeypatch):
+    monkeypatch.setattr(config, "load_dotenv", lambda **kwargs: None)
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "mock-system-user-token")
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "1234567890")
+    monkeypatch.setenv("WHATSAPP_API_VERSION", "v25.0")
+
+    settings = config.load_settings()
+
+    assert settings.whatsapp_access_token == "mock-system-user-token"
+    assert settings.whatsapp_phone_number_id == "1234567890"
+    assert settings.whatsapp_api_version == "v25.0"
+    assert "mock-system-user-token" not in repr(settings)
+
+
 def test_tomtom_settings_read_environment_without_repr_exposing_key(monkeypatch):
     monkeypatch.setenv("TOMTOM_API_KEY", "mock-tomtom-key")
     monkeypatch.setenv("TOMTOM_LOCATION_BIAS_LABEL", "Bengaluru")
@@ -128,3 +142,16 @@ def test_whatsapp_template_parameter_mode_is_configurable_and_invalid_values_are
     settings = config.load_settings()
 
     assert settings.whatsapp_template_has_body_parameter is expected
+
+
+def test_existing_route_monitoring_template_configuration_is_loaded(monkeypatch):
+    from lifepilot.config import load_settings
+
+    monkeypatch.setenv("WHATSAPP_ALERT_TEMPLATE_NAME", "route_monitoring_update")
+    monkeypatch.setenv("WHATSAPP_TEMPLATE_LANGUAGE", "en")
+    monkeypatch.setenv("WHATSAPP_TEMPLATE_HAS_BODY_PARAMETER", "true")
+    settings = load_settings()
+    assert settings.whatsapp_alert_template_name == "route_monitoring_update"
+    assert settings.whatsapp_template_language == "en"
+    assert settings.whatsapp_template_has_body_parameter is True
+    assert "WHATSAPP_ACCESS_TOKEN" not in repr(settings)

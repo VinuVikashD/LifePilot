@@ -2,12 +2,13 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lifepilot.routing.base import GeocodedLocation, RouteRecommendation
+from lifepilot.routing.base import GeocodedLocation, RouteAlternative, RouteRecommendation
 from lifepilot.routing.job_store import (
     SQLiteMonitoringJobStore,
     default_monitoring_database_path,
@@ -225,6 +226,88 @@ def test_worker_persists_success_and_schedules_next_check(tmp_path):
     assert persisted.last_checked_at == NOW
     assert persisted.error_category is None
     assert persisted.next_check_at == NOW + timedelta(seconds=300)
+
+
+def test_worker_sends_opted_in_whatsapp_traffic_alert_for_regular_route_job(tmp_path):
+    store = _store(tmp_path)
+    baseline = _route(60)
+    job = _create(store, initial_recommendation=baseline)
+    store.save_whatsapp_preferences(
+        recipient_number="+919876543210", enabled=True, consent_confirmed=True,
+        recipient_verified=True, weather_enabled=False, traffic_enabled=True,
+        appointments_enabled=True, cooldown_minutes=60, now=NOW,
+    )
+    faster_alternative = RouteAlternative(
+        label="Alternative 1", estimated_duration_minutes=54,
+        distance_kilometers=10.8,
+    )
+    refreshed = _route(70).model_copy(update={"alternatives": [faster_alternative]})
+
+    class FakeWhatsAppSender:
+        config = SimpleNamespace(is_configured=True, recipient_number=None)
+
+        def __init__(self):
+            self.messages = []
+
+        def send(self, recipient, message):
+            self.messages.append((recipient, message))
+            return SimpleNamespace(provider_message_id="wamid.mock")
+
+    sender = FakeWhatsAppSender()
+    summary = run_due_jobs(
+        store,
+        MockProvider(route=refreshed),
+        now=lambda: NOW,
+        whatsapp_sender=sender,
+    )
+
+    assert summary.succeeded == 1
+    assert summary.notifications_submitted == 1
+    assert len(sender.messages) == 1
+    assert sender.messages[0][0] == "919876543210"
+    assert "70 minutes, up from 60 minutes" in sender.messages[0][1]
+    assert "Alternative 1" in sender.messages[0][1]
+    latest = store.latest_whatsapp_notification(job.job_id)
+    assert latest["category"] == "traffic"
+    assert latest["status"] == "SENT"
+
+
+def test_additive_whatsapp_diagnostic_migration_preserves_existing_events(tmp_path):
+    database = tmp_path / "pre-diagnostics.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """CREATE TABLE whatsapp_notification_events (
+                event_id TEXT PRIMARY KEY,job_id TEXT NOT NULL,category TEXT NOT NULL,
+                signature TEXT NOT NULL,status TEXT NOT NULL,attempted_at TEXT NOT NULL,
+                accepted_at TEXT,error_category TEXT,provider_message_id TEXT,
+                provider_status_code INTEGER
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO whatsapp_notification_events VALUES
+               ('legacy-event','legacy-job','traffic','legacy-signature','SENT',
+                '2026-12-10T09:00:00+00:00','2026-12-10T09:00:00+00:00',NULL,
+                'wamid.legacy',200)"""
+        )
+
+    store = SQLiteMonitoringJobStore(database)
+    legacy = store.latest_whatsapp_notification("legacy-job")
+    assert legacy["status"] == "SENT"
+    assert legacy["provider_status_code"] == 200
+    assert legacy["provider_error_code"] is None
+    assert legacy["provider_error_detail"] is None
+
+    store.record_whatsapp_notification(
+        "new-job", "traffic", "safe-signature", status="FAILED", now=NOW,
+        error_category="authentication_failed", provider_status_code=401,
+        provider_error_code=190, provider_error_subcode=463,
+        provider_error_type="OAuthException", provider_error_detail="Expired session.",
+    )
+    new_event = store.latest_whatsapp_notification("new-job")
+    assert new_event["provider_error_code"] == 190
+    assert new_event["provider_error_subcode"] == 463
+    assert new_event["provider_error_type"] == "OAuthException"
+    assert new_event["provider_error_detail"] == "Expired session."
 
 
 def test_worker_initial_route_is_not_marked_suitable_when_arrival_is_infeasible(tmp_path):

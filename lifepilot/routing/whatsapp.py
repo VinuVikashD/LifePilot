@@ -21,6 +21,10 @@ _PHONE_NUMBER_ID = re.compile(r"^\d+$")
 _TEMPLATE_NAME = re.compile(r"^[a-zA-Z0-9_]{1,512}$")
 _LANGUAGE_CODE = re.compile(r"^[a-zA-Z]{2,3}(?:_[a-zA-Z0-9]{2,8})*$")
 _TIMEOUT_SECONDS = 10.0
+_URL_RE = re.compile(r"(?i)https?://\S+")
+_LONG_NUMBER_RE = re.compile(r"(?<!\w)\+?\d[\d\s().-]{6,}\d(?!\w)")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_TOKEN_RE = re.compile(r"\b(?:EA[A-Za-z0-9]{20,}|[A-Za-z0-9_-]{40,})\b")
 
 
 def validate_recipient_number(value: str) -> str:
@@ -99,12 +103,118 @@ class WhatsAppSendResult:
 
 
 class WhatsAppDeliveryError(RuntimeError):
-    """Sanitized send failure containing no response text or request data."""
+    """Sanitized send failure with optional safe Meta error diagnostics."""
 
-    def __init__(self, category: str, status_code: Optional[int] = None):
+    def __init__(
+        self,
+        category: str,
+        status_code: Optional[int] = None,
+        *,
+        provider_error_code: Optional[int] = None,
+        provider_error_subcode: Optional[int] = None,
+        provider_error_type: Optional[str] = None,
+        safe_detail: Optional[str] = None,
+    ):
         super().__init__(category)
         self.category = category
         self.status_code = status_code
+        self.provider_error_code = provider_error_code
+        self.provider_error_subcode = provider_error_subcode
+        self.provider_error_type = provider_error_type
+        self.safe_detail = safe_detail
+
+
+def _safe_meta_error_details(
+    body: bytes,
+    *,
+    config: WhatsAppCloudConfig,
+    submitted_message: str,
+    recipient_number: str,
+) -> dict:
+    """Extract bounded Meta error details while removing secrets and request data."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return {}
+
+    def safe_int(name: str) -> Optional[int]:
+        value = error.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    provider_type = error.get("type")
+    if not isinstance(provider_type, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", provider_type):
+        provider_type = None
+    detail_values = [error.get("message")]
+    error_data = error.get("error_data")
+    if isinstance(error_data, dict):
+        detail_values.append(error_data.get("details"))
+    sanitized_values = []
+    for detail in detail_values:
+        if isinstance(detail, str):
+            detail = detail[:1000]
+            for sensitive in (
+                config.access_token,
+                config.phone_number_id,
+                config.business_account_id,
+                config.recipient_number,
+                recipient_number,
+                submitted_message,
+            ):
+                if sensitive:
+                    detail = detail.replace(sensitive, "[redacted]")
+            detail = _BEARER_RE.sub("Bearer [redacted]", detail)
+            detail = _URL_RE.sub("[URL omitted]", detail)
+            detail = _TOKEN_RE.sub("[token omitted]", detail)
+            detail = _LONG_NUMBER_RE.sub("[number omitted]", detail)
+            detail = re.sub(r"[\x00-\x1f\x7f]", " ", detail)
+            detail = re.sub(r"\s+", " ", detail).strip()
+            if detail and detail not in sanitized_values:
+                sanitized_values.append(detail)
+    if sanitized_values:
+        detail = "; ".join(sanitized_values)[:360]
+    else:
+        detail = None
+
+    return {
+        "provider_error_code": safe_int("code"),
+        "provider_error_subcode": safe_int("error_subcode"),
+        "provider_error_type": provider_type,
+        "safe_detail": detail,
+    }
+
+
+def whatsapp_error_explanation(
+    category: Optional[str],
+    provider_error_code: Optional[int] = None,
+    provider_error_subcode: Optional[int] = None,
+) -> Optional[str]:
+    """Return a safe, actionable explanation for common Cloud API errors."""
+    if provider_error_code == 190:
+        explanation = (
+            "Meta rejected the access token as invalid, expired, or revoked. Configure a "
+            "valid System User access token with whatsapp_business_messaging permission, "
+            "then restart Streamlit to reload the environment."
+        )
+        if provider_error_subcode in {463, 467}:
+            explanation = (
+                "Meta reports that the access-token session is expired or invalid. Configure "
+                "a valid System User access token with whatsapp_business_messaging permission, "
+                "then restart Streamlit to reload the environment."
+            )
+        return explanation
+    if category == "authentication_failed":
+        return "Meta authentication failed. Check the token and its WhatsApp messaging permission."
+    if provider_error_code in {132000, 132012, 132018}:
+        return (
+            "Meta could not validate the template parameters. Check the approved template "
+            "language, parameter count, and parameter format."
+        )
+    if category == "rate_limited":
+        return "Meta is rate limiting messages. Wait before retrying."
+    return None
 
 
 class WhatsAppCloudSender:
@@ -162,13 +272,27 @@ class WhatsAppCloudSender:
                 payload = json.loads(response.read().decode("utf-8"))
                 response_status = getattr(response, "status", None)
         except HTTPError as exc:
-            if exc.code == 401 or exc.code == 403:
+            if exc.code == 401:
                 category = "authentication_failed"
+            elif exc.code == 403:
+                category = "permissions_error"
             elif exc.code == 429:
                 category = "rate_limited"
             else:
                 category = "provider_http_error"
-            raise WhatsAppDeliveryError(category, exc.code) from None
+            try:
+                error_body = exc.read(8192)
+            except Exception:
+                error_body = b""
+            error_details = _safe_meta_error_details(
+                error_body,
+                config=self.config,
+                submitted_message=message,
+                recipient_number=recipient,
+            )
+            raise WhatsAppDeliveryError(
+                category, exc.code, **error_details
+            ) from None
         except (TimeoutError, URLError, OSError):
             raise WhatsAppDeliveryError("network_or_timeout") from None
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
@@ -285,20 +409,28 @@ def format_traffic_alert(
     old_minutes = result.previous_duration_minutes
     new_minutes = result.latest_duration_minutes
     duration_increase = bool(
-        result.significant_duration_increase
+        (result.duration_increase_significant or result.significant_duration_increase)
         and old_minutes is not None and new_minutes is not None
         and new_minutes > old_minutes
     )
     departure_shift = 0
     feasibility_lost = False
     if previous is not None and current is not None:
-        departure_shift = int(
-            (previous.recommended_departure_at - current.recommended_departure_at)
-            .total_seconds() // 60
-        )
+        if (
+            previous.recommended_departure_at.tzinfo is None
+            or current.recommended_departure_at.tzinfo is None
+            or previous.appointment_at.tzinfo is None
+            or current.appointment_at.tzinfo is None
+        ):
+            return None
+        departure_shift = int((
+            previous.recommended_departure_at - current.recommended_departure_at
+        ).total_seconds() // 60)
         feasibility_lost = previous.departure_is_feasible and not current.departure_is_feasible
     departure_moved_earlier = departure_shift >= departure_change_threshold_minutes
-    if not duration_increase and not departure_moved_earlier and not feasibility_lost:
+    departure_moved_later = departure_shift <= -departure_change_threshold_minutes
+    alternative = result.recommended_alternative
+    if not duration_increase and not departure_moved_earlier and not departure_moved_later and not feasibility_lost and alternative is None:
         return None
     lines = [
         "LifePilot Traffic Alert",
@@ -310,15 +442,25 @@ def format_traffic_alert(
             f"The latest provider estimate is {new_minutes} minutes, up from {old_minutes} minutes."
         )
         signature_parts.append(f"duration:{old_minutes}->{new_minutes}")
+    if alternative is not None:
+        lines.append(
+            f"A faster alternative is now available: {alternative.label}, "
+            f"{alternative.estimated_duration_minutes} minutes and "
+            f"{alternative.distance_kilometers:g} km."
+        )
+        signature_parts.append(
+            f"alternative:{alternative.label}:{alternative.estimated_duration_minutes}"
+        )
     if previous is not None and current is not None:
-        if current.appointment_at.tzinfo is None or current.recommended_departure_at.tzinfo is None:
-            return None
         lines.append(f"Appointment: {_appointment_label(current)}.")
-        if departure_moved_earlier:
+        if departure_moved_earlier or departure_moved_later:
+            direction = "earlier" if departure_moved_earlier else "later"
+            change_minutes = abs(departure_shift)
             lines.append(
                 "Recommended departure changed from "
                 f"{previous.recommended_departure_at.strftime('%I:%M %p %Z').lstrip('0')} to "
-                f"{current.recommended_departure_at.strftime('%I:%M %p %Z').lstrip('0')} earlier."
+                f"{current.recommended_departure_at.strftime('%I:%M %p %Z').lstrip('0')} "
+                f"({change_minutes} minutes {direction})."
             )
             signature_parts.append(f"departure:{current.recommended_departure_at.isoformat()}")
         if feasibility_lost:

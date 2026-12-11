@@ -25,18 +25,38 @@ REQUIRED_PREDICTION_FEATURES = {
 }
 
 
-def load_speed_model(model_path: Path = None, metadata_path: Path = None) -> Tuple[object, Dict[str, object]]:
-    """Load the fitted pipeline and metadata; reject schema-mismatched artifacts."""
+def load_speed_metadata(
+    model_path: Path = None, metadata_path: Path = None
+) -> Dict[str, object]:
+    """Load metadata and reject artifacts from an incompatible feature schema."""
     model_file = Path(model_path) if model_path is not None else DEFAULT_MODEL_DIR / MODEL_FILENAME
     metadata_file = Path(metadata_path) if metadata_path is not None else model_file.with_name(METADATA_FILENAME)
-    if not model_file.is_file():
-        raise FileNotFoundError("Trained speed model artifact not found: " + str(model_file))
     if not metadata_file.is_file():
         raise FileNotFoundError("Speed model metadata not found: " + str(metadata_file))
     metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
     if metadata.get("feature_names") != FEATURE_COLUMNS:
         raise ValueError("Saved model feature schema does not match this application version")
-    return joblib.load(model_file), metadata
+    model_name = metadata.get("model_name")
+    evaluation = metadata.get("evaluation")
+    selected_model = evaluation.get("selected_ml_model") if isinstance(evaluation, dict) else None
+    if not isinstance(model_name, str) or model_name != selected_model:
+        raise ValueError("Saved model metadata has an inconsistent model selection")
+    return metadata
+
+
+def load_speed_model(model_path: Path = None, metadata_path: Path = None) -> Tuple[object, Dict[str, object]]:
+    """Load the fitted pipeline and metadata; reject schema-mismatched artifacts."""
+    model_file = Path(model_path) if model_path is not None else DEFAULT_MODEL_DIR / MODEL_FILENAME
+    if not model_file.is_file():
+        raise FileNotFoundError("Trained speed model artifact not found: " + str(model_file))
+    metadata = load_speed_metadata(model_file, metadata_path)
+    model = joblib.load(model_file)
+    if not callable(getattr(model, "predict", None)):
+        raise ValueError("Saved artifact is not a fitted prediction pipeline")
+    model_features = getattr(model, "feature_names_in_", None)
+    if model_features is not None and list(model_features) != FEATURE_COLUMNS:
+        raise ValueError("Saved model feature schema does not match this application version")
+    return model, metadata
 
 
 def predict_next_speed(model: object, features: Mapping[str, object]) -> Dict[str, float]:
@@ -44,6 +64,9 @@ def predict_next_speed(model: object, features: Mapping[str, object]) -> Dict[st
     missing = sorted(REQUIRED_PREDICTION_FEATURES.difference(features.keys()))
     if missing:
         raise ValueError("Missing required prediction inputs: " + ", ".join(missing))
+    unexpected = sorted(set(features.keys()).difference(FEATURE_COLUMNS))
+    if unexpected:
+        raise ValueError("Unexpected prediction inputs: " + ", ".join(unexpected))
 
     row = {column: features.get(column, np.nan) for column in FEATURE_COLUMNS}
     if row["vehicle_type"] is None or pd.isna(row["vehicle_type"]):

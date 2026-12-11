@@ -93,6 +93,25 @@ def test_saved_goal_task_duration_edit_persists_and_keeps_progress(tmp_path):
     assert task_id in reloaded.completed_task_ids
 
 
+def test_saved_goal_initial_task_durations_match_generated_plan(tmp_path):
+    store = SQLiteGoalStore(tmp_path / "goals.sqlite3")
+    plan = create_plan(understand_goal("Prepare for an interview"), time_available_minutes=120)
+    saved = store.save_plan(plan, priority="high")
+
+    reloaded = SQLiteGoalStore(store.path).list_goals()[0]
+    expected = {
+        task_id: task.estimated_minutes
+        for task_id, task, _ in plan_task_items(plan)
+    }
+    actual = {
+        task_id: task.estimated_minutes
+        for task_id, task, _ in plan_task_items(reloaded.plan)
+    }
+
+    assert saved.goal_id == reloaded.goal_id
+    assert actual == expected
+
+
 def test_saved_goal_rejects_invalid_or_over_budget_duration_without_changes(tmp_path):
     store = SQLiteGoalStore(tmp_path / "goals.sqlite3")
     plan = create_plan(understand_goal("Prepare for an interview"), time_available_minutes=60)

@@ -6,8 +6,10 @@ This is a short-horizon, vehicle-level speed prediction experiment. It predicts 
 vehicle's **next recorded longitudinal speed after the source smoothed inputs become
 available**. It uses about 30 minutes of observations collected on February 13, 2014,
 at one northbound road section in Saidapet, Chennai. It is not a city-wide Chennai,
-route-level, traffic-volume, congestion, or day-ahead model. It is not connected to
-TomTom route-duration estimates or LifePilot's route replanning.
+route-level, traffic-volume, congestion, or day-ahead model. Its output is never
+converted to TomTom route duration. The risk engine may display a validated vehicle-
+level result as separate advisory evidence, but does not automatically change the
+departure recommendation or a saved plan.
 
 ## Dataset and attribution
 
@@ -38,6 +40,19 @@ request citation of Kanagaraj, V., Asaithambi, G., Toledo, T., & Lee, T.-C. (201
 Record* 2491, 1–11. The page and guide do not state an explicit data licence; confirm
 reuse and redistribution terms with the authors. The source workbooks are not
 modified by training.
+
+### Obtaining the source workbooks
+
+Download both Excel files from the [Technion mixed-traffic trajectory data page](https://toledo.net.technion.ac.il/mixed-traffic-trajectory-data/):
+
+- `ChennaiTrajectoryData2.45-3.00PM.xlsx`
+- `ChennaiTrajectoryData3.00-3.15PM.xlsx`
+
+Place them in `data/raw/technion/` with those filenames. The linked data-description
+PDF describes the fields and collection. The page and guide do not state an explicit
+redistribution license. Obtain clarification from the authors or supervisor before
+redistributing either workbook. `data/raw/` is ignored by Git; do not add the source
+workbooks to the repository.
 
 ## Preprocessing and target
 
@@ -115,6 +130,22 @@ The selected fitted preprocessing/model pipeline is saved with joblib at
 target, dataset source/scope, processing caveat, boundaries, metrics, parameters, and
 runtime versions are in `models/ml_traffic/metadata.json`. The artifact was trained
 with Python 3.13.15, scikit-learn 1.9.1, joblib 1.6.0, pandas 3.0.6, and NumPy 2.5.4.
+The artifact and metadata are present in the current local workspace, but they are not
+in the initial Git commit; the `.joblib` file is ignored by Git.
+
+`lifepilot.ml_traffic.prediction.load_speed_metadata()` reads and validates the JSON
+schema. `load_speed_model()` loads the fitted pipeline with `joblib` and checks its
+feature names; neither helper retrains. The Route Monitoring dashboard uses these
+helpers to report model availability and saved metrics. Metadata can still be shown if
+the artifact is absent, but predictions require the compatible pipeline. The `.joblib`
+file is ignored by Git because redistribution rights for this dataset-derived artifact
+are not established. Keep a permitted copy locally at the path above or use an approved
+private distribution process.
+
+Workbook training requires Python 3.13, pandas, NumPy, scikit-learn, joblib, and
+`openpyxl` (declared in `requirements.txt`), plus both original Excel files. The
+Streamlit panel does not need the source workbooks to load a local model and metadata;
+normal app startup and dashboard rendering do not train the model.
 
 From the project directory, run:
 
@@ -123,9 +154,23 @@ From the project directory, run:
 .venv\Scripts\python.exe -m pytest -q tests\test_ml_traffic.py
 ```
 
+Run the training command only when both original workbooks are present and you intend
+to create or replace local artifacts. It reads from `data/raw/technion/` and writes to
+`models/ml_traffic/`; it does not download data. Do not commit the source workbooks or
+generated `.joblib` artifact without confirmed redistribution permission.
+
 `lifepilot.ml_traffic.prediction.load_speed_model()` loads the saved pipeline and
-rejects a feature-schema mismatch. `predict_next_speed()` validates required inputs
-and returns m/s and km/h. This prediction helper is not wired into the Streamlit UI.
+rejects a feature-schema mismatch. `ChennaiVehicleSpeedPredictionService` validates
+the full inference schema, returns structured provenance and metrics, and uses the
+saved preprocessing pipeline. `lifepilot.risk_engine.assess_travel_risk()` consumes
+only that service's validated vehicle-level result as a separate evidence source.
+The Streamlit route UI currently has no compatible vehicle-sensor feed or feature
+record, so it shows **“Live ML prediction unavailable – compatible vehicle observations
+are not connected.”** rather than deriving inputs from TomTom. The Route Monitoring
+experiment panel reads saved metadata without retraining, distinguishes held-out test
+metrics from inner-validation selection metrics, and can still show valid metadata when
+the optional fitted artifact is missing. Observed/predicted speed and ML risk findings
+appear only when a valid vehicle record is actually supplied.
 
 ## Limitations
 
@@ -138,6 +183,10 @@ and returns m/s and km/h. This prediction helper is not wired into the Streamlit
 - The dataset contains no weather fields. No Chennai weather API values are joined to
   this historical traffic sample.
 - These metrics do not predict traffic volume, congestion labels, route duration, or
-  arrival feasibility. Do not use them to modify TomTom estimates or replan routes.
+  arrival feasibility. The risk engine can flag a relative decrease of 20% by default
+  (the caller may configure the threshold) in a single vehicle's predicted next speed
+  as a research indicator, but it does not
+  convert that value to route minutes. It may advise the user to review the departure
+  plan; it never changes an appointment, departure time, or saved plan automatically.
 - The provider's page and guide do not identify a data licence. Confirm reuse terms
   before redistributing the workbooks or artifacts.

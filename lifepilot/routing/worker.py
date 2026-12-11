@@ -100,12 +100,15 @@ def _deliver_whatsapp_alert(
     """Apply saved consent, dedupe and cooldown before a sanitized send attempt."""
     if alert is None:
         return (0, 0)
+    prefs = store.get_whatsapp_preferences()
+    # The locally saved preference is the user's chosen cooldown. Keep the
+    # worker setting as a fallback for older preference rows.
+    effective_cooldown = int(prefs.get("cooldown_minutes") or cooldown_minutes)
     if not store.whatsapp_alert_permitted(
         job.job_id, alert.category, alert.signature,
-        now=now, cooldown_minutes=cooldown_minutes,
+        now=now, cooldown_minutes=effective_cooldown,
     ):
         return (0, 0)
-    prefs = store.get_whatsapp_preferences()
     channel_enabled = (
         prefs["weather_enabled"] if alert.category == "weather"
         else prefs["traffic_enabled"]
@@ -141,6 +144,10 @@ def _deliver_whatsapp_alert(
             job.job_id, alert.category, alert.signature, status="FAILED",
             now=now, error_category=exc.category,
             provider_status_code=exc.status_code,
+            provider_error_code=exc.provider_error_code,
+            provider_error_subcode=exc.provider_error_subcode,
+            provider_error_type=exc.provider_error_type,
+            provider_error_detail=exc.safe_detail,
         )
         return (0, 1)
     except Exception:
@@ -149,6 +156,11 @@ def _deliver_whatsapp_alert(
             now=now, error_category="delivery_failed",
         )
         return (0, 1)
+    if getattr(result, "status", None) == "DRY_RUN":
+        store.record_whatsapp_dry_run_condition(
+            job.job_id, alert.category, alert.signature, now=now,
+        )
+        return (0, 0)
     store.record_whatsapp_notification(
         job.job_id, alert.category, alert.signature, status="SENT",
         now=now, provider_message_id=result.provider_message_id,
@@ -240,6 +252,16 @@ def _process_claimed_job(
                 duration_change_percent=percent,
                 duration_increase_significant=significant,
                 significant_duration_increase=significant,
+                recommended_alternative=min(
+                    (
+                        alternative for alternative in route.alternatives
+                        if route.estimated_duration_minutes
+                        - alternative.estimated_duration_minutes
+                        >= job.thresholds.alternative_improvement_minutes
+                    ),
+                    key=lambda alternative: alternative.estimated_duration_minutes,
+                    default=None,
+                ),
             )
         except FutureTravelAssessmentError as exc:
             result = None
@@ -365,35 +387,39 @@ def _process_claimed_job(
                         job.job_id, event.signature, now=result.checked_at
                     ):
                         notifications_submitted += 1
-        if job.job_kind == "future_appointment" and future_assessment is not None:
-            weather_alert = (
-                format_weather_alert(previous_future_assessment, future_assessment)
-                if previous_future_assessment is not None else None
+        is_appointment = (
+            job.job_kind == "future_appointment" and future_assessment is not None
+        )
+        weather_alert = None
+        if is_appointment and previous_future_assessment is not None:
+            weather_alert = format_weather_alert(
+                previous_future_assessment, future_assessment
             )
-            traffic_alert = format_traffic_alert(
-                result,
-                previous=previous_future_assessment,
-                current=future_assessment,
-                departure_change_threshold_minutes=future_departure_alert_minutes,
-            )
-            if weather_alert is None:
-                store.clear_whatsapp_alert_condition(job.job_id, "weather")
-            if traffic_alert is None:
-                store.clear_whatsapp_alert_condition(job.job_id, "traffic")
-            if whatsapp_sender is not None:
-                for alert in (weather_alert, traffic_alert):
-                    if alert is None:
-                        continue
-                    sent, failed = _deliver_whatsapp_alert(
-                        store,
-                        job,
-                        alert,
-                        sender=whatsapp_sender,
-                        now=result.checked_at,
-                        cooldown_minutes=whatsapp_alert_cooldown_minutes,
-                    )
-                    notifications_submitted += sent
-                    notification_failures += failed
+        traffic_alert = format_traffic_alert(
+            result,
+            previous=previous_future_assessment if is_appointment else None,
+            current=future_assessment if is_appointment else None,
+            departure_change_threshold_minutes=future_departure_alert_minutes,
+        )
+        if is_appointment and weather_alert is None:
+            store.clear_whatsapp_alert_condition(job.job_id, "weather")
+        if traffic_alert is None:
+            store.clear_whatsapp_alert_condition(job.job_id, "traffic")
+        if whatsapp_sender is not None:
+            alerts = ([weather_alert] if is_appointment else []) + [traffic_alert]
+            for alert in alerts:
+                if alert is None:
+                    continue
+                sent, failed = _deliver_whatsapp_alert(
+                    store,
+                    job,
+                    alert,
+                    sender=whatsapp_sender,
+                    now=result.checked_at,
+                    cooldown_minutes=whatsapp_alert_cooldown_minutes,
+                )
+                notifications_submitted += sent
+                notification_failures += failed
         return (1, 0, 0, notifications_submitted, notification_failures)
 
     failure_time = clock()

@@ -7,7 +7,7 @@ from typing import Any
 from lifepilot.routing.base import GeocodedLocation, RouteRecommendation
 
 
-ROUTE_COLORS = ("#e85d5d", "#2676c7", "#8a55c2", "#169878", "#dd8b27", "#44546a")
+ROUTE_COLORS = ("#2563EB", "#0D9488", "#7C3AED", "#D97706", "#DC2626", "#475569")
 
 
 def build_route_map_payload(
